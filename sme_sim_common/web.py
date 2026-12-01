@@ -327,17 +327,17 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
 
     product_routers = list(product_routers or ())
     product_routes = [rt for r in product_routers for rt in (getattr(r, "routes", None) or [r])]
-    # A product that registers its own POST /api/undo/{token} (sme-bacnet-sim 0.6.0) keeps its undo: common's is
-    # then switched off exactly like features={"undo": False} (no route, no ``undo`` field, app.state.undo None).
-    product_undo = any(getattr(rt, "path", None) == "/api/undo/{token}" and "POST" in (getattr(rt, "methods", None) or ())
-                       for rt in product_routes)
-    if product_undo:
-        on["undo"] = False
-    store = (undo_store if undo_store is not None else UndoStore()) if on["undo"] else None
 
     def product_has(method: str, path: str) -> bool:
+        # True when a product_routers route already serves METHOD PATH: common then registers nothing for it.
         return any(getattr(rt, "path", None) == path and method in (getattr(rt, "methods", None) or ())
                    for rt in product_routes)
+
+    # A product that registers its own POST /api/undo/{token} (sme-bacnet-sim 0.6.0) keeps its undo: common's is
+    # then switched off exactly like features={"undo": False} (no route, no ``undo`` field, app.state.undo None).
+    if product_has("POST", "/api/undo/{token}"):
+        on["undo"] = False
+    store = (undo_store if undo_store is not None else UndoStore()) if on["undo"] else None
 
     def yaml_response(text: str) -> PlainTextResponse:
         return PlainTextResponse(text, media_type="application/x-yaml")
