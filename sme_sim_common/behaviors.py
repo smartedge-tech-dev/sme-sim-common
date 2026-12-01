@@ -438,3 +438,116 @@ def make_behavior(spec: Optional[Dict[str, Any]], base_dir: Optional[Path] = Non
         return cls(spec)
     except KeyError as e:
         raise ValueError(f"behavior {kind!r} missing parameter {e}") from None
+
+
+# --------------------------------------------------------------------------- parameter schema
+
+BEHAVIOR_PARAM_KINDS = ("number", "expr", "text", "bool", "choice")
+"""``number``: a float; ``expr``: a number or an expression (see :func:`compile_expr`); ``text``: a string;
+``bool``: true / false; ``choice``: one of ``choices``."""
+
+
+def _p(name: str, kind: str, default: Any = None, *, required: Optional[bool] = None, min: Optional[float] = None,
+       max: Optional[float] = None, choices: Optional[List[str]] = None, path: bool = False) -> Dict[str, Any]:
+    req = default is None if required is None else required
+    return {"name": name, "kind": kind, "default": default, "required": req, "min": min, "max": max,
+            "choices": choices, "path": path}
+
+
+# Parameters of every BEHAVIORS type, read off the classes above (keep both in sync; tests check the type list).
+# ``default`` is the value the class uses when the key is missing (None + required = the class needs it;
+# None + not required = computed, e.g. random_walk ``step`` = (max - min) / 50). ``path``: the value is a file
+# path, relative paths resolve against the config file's directory.
+BEHAVIOR_SCHEMA: List[Dict[str, Any]] = [
+    {"type": "sine", "params": [_p("min", "number", 0), _p("max", "number", 100), _p("period", "number", 60),
+                                _p("phase", "number", 0), _p("noise", "number", 0)]},
+    {"type": "random", "params": [_p("min", "number", 0), _p("max", "number", 100)]},
+    {"type": "random_walk", "params": [_p("min", "number", 0), _p("max", "number", 100),
+                                       _p("step", "number", required=False)]},
+    {"type": "expr", "params": [_p("expr", "expr")]},
+    {"type": "follow", "params": [_p("target", "expr"), _p("tau", "number", 60), _p("noise", "number", 0)]},
+    {"type": "ramp", "params": [_p("target", "expr"), _p("rate", "expr", 1)]},
+    {"type": "counter", "params": [_p("rate", "expr", 1)]},
+    {"type": "pulse", "params": [_p("rate", "expr", 1)]},
+    {"type": "replay", "params": [_p("file", "text", path=True), _p("column", "text"),
+                                  _p("interpolate", "choice", "linear", choices=["linear", "step"]),
+                                  _p("loop", "bool", False), _p("offset", "text", 0)]},
+]
+
+NO_BEHAVIOR = ("none", "static")
+"""``type`` values meaning "no behavior" (as in :func:`make_behavior`)."""
+
+
+def _is_number(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def validate_behavior(spec: Any, schema: Optional[List[Dict[str, Any]]] = None) -> Optional[Dict[str, Any]]:
+    """Check a behavior spec against ``schema`` (default :data:`BEHAVIOR_SCHEMA`); returns the spec, or ``None``
+    for no behavior (``None`` / ``{}`` / type ``none`` / ``static``).
+
+    Checks the type, required parameters, the kind of every known parameter (numeric strings count as numbers,
+    expression strings are compiled), ``min`` / ``max`` and ``choices``. Keys the schema does not know are kept
+    (the behavior ignores them). Raises ``ValueError`` listing every problem (``.errors``: the list).
+    """
+    if spec is None or spec == {}:
+        return None
+    if not isinstance(spec, dict):
+        raise ValueError("behavior must be an object with a 'type'")
+    kind = spec.get("type")
+    if kind in (None,) + NO_BEHAVIOR:
+        return None
+    types = {s["type"]: s for s in (BEHAVIOR_SCHEMA if schema is None else schema)}
+    if kind not in types:
+        raise ValueError(f"unknown behavior type: {kind!r} (known: {', '.join(types)})")
+    errors: List[str] = []
+    for p in types[kind]["params"]:
+        name, v = p["name"], spec.get(p["name"])
+        if v is None or (isinstance(v, str) and not v.strip() and p["kind"] != "text"):
+            if p.get("required"):
+                errors.append(f"{kind}: {name!r} is required")
+            continue
+        k = p["kind"]
+        num: Optional[float] = None
+        if k == "number":
+            try:
+                num = float(v) if not isinstance(v, bool) else None
+            except (TypeError, ValueError):
+                num = None
+            if num is None or not math.isfinite(num):
+                errors.append(f"{kind}: {name!r} must be a number, got {v!r}")
+                continue
+        elif k == "expr":
+            if _is_number(v):
+                num = float(v)
+            elif isinstance(v, str):
+                try:
+                    compile_expr(v)
+                except ExpressionError as e:
+                    errors.append(f"{kind}: {name!r}: {e}")
+                continue
+            else:
+                errors.append(f"{kind}: {name!r} must be a number or an expression, got {v!r}")
+                continue
+        elif k == "bool":
+            if not isinstance(v, bool):
+                errors.append(f"{kind}: {name!r} must be true or false, got {v!r}")
+            continue
+        elif k == "choice":
+            if v not in (p.get("choices") or ()):
+                errors.append(f"{kind}: {name!r} must be one of {', '.join(map(str, p.get('choices') or ()))}, "
+                              f"got {v!r}")
+            continue
+        elif k == "text":
+            if not isinstance(v, (str, int, float)) or isinstance(v, bool) or (p.get("required") and not str(v).strip()):
+                errors.append(f"{kind}: {name!r} must be text, got {v!r}")
+            continue
+        if num is not None and p.get("min") is not None and num < p["min"]:
+            errors.append(f"{kind}: {name!r} must be >= {p['min']}, got {v!r}")
+        if num is not None and p.get("max") is not None and num > p["max"]:
+            errors.append(f"{kind}: {name!r} must be <= {p['max']}, got {v!r}")
+    if errors:
+        err = ValueError("; ".join(errors))
+        err.errors = errors  # type: ignore[attr-defined]
+        raise err
+    return spec
