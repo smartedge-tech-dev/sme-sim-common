@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-02
+
 ### Added
 - `sme_sim_common.config`: `user_data_dir(app_name)` (`~/.<app_name>`) and `default_config_path(app_name,
   bundled)` (`~/.<app_name>/config.yaml`; on the first run the directory is created and the bundled demo config
