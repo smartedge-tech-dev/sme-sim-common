@@ -53,6 +53,17 @@
  *                                       state was reset". Returns the bar element, or null when the undo feature
  *                                       is off. The shell never shows it by itself.
  *   Shell.undo(token)                   POST /api/undo/{token}; Promise of the JSON body (rejects on HTTP errors)
+ *   Shell.downloadCsv(name, header, rows)  save a CSV file: UTF-8 BOM, CRLF, RFC 4180 quoting; text cells starting
+ *                                       with "=", "+", "-", "@", "\uff20", TAB or CR get a leading "'" (formula
+ *                                       injection guard). ".csv" is appended to name when missing. Returns the text.
+ *   Shell.eventKind(ev)                 the filter kind of an event: ev.kind, else ev.level, else "".
+ *   Shell.logFilter(host, opts)         mountable event-log toolbar (features.logFilter): kind multi-select (kinds
+ *                                       appearing later are shown by default) + Export CSV. The shell has no log
+ *                                       pane of its own and never touches the product's: host (element or id) is
+ *                                       where the product wants the toolbar, or null to place ctl.el itself.
+ *                                       opts: {onChange(ctl), name: "events", columns: [..], row(ev) -> [..]}.
+ *                                       Returns null when the feature is off, else ctl = {el, update(events),
+ *                                       shows(ev), filter(events?), exportCsv(), kinds(), hidden()}.
  *   Shell.onMessage(msg)                optional: hand every /ws message to the shell (the shell opens no WS);
  *                                       it reads `dirty` / `has_file` from the snapshot and {type: "dirty"} pushes
  *   Shell.refreshDirty()                re-read the unsaved state with one GET /api/state (call after a
@@ -111,6 +122,12 @@
     "shell.undo.runtime_reset": "Configuration restored; runtime state was reset",
     "shell.undo.failed": "Undo failed: {error}",
     "shell.import.copy_failed": "Could not copy to the clipboard",
+    "shell.log.kinds": "Event kinds",
+    "shell.log.kinds.all": "All kinds",
+    "shell.log.kinds.some": "{n} of {total} kinds",
+    "shell.log.kinds.select_all": "All",
+    "shell.log.kinds.select_none": "None",
+    "shell.log.export": "Export CSV",
   }, I18N.en || {});
   I18N.ja = Object.assign({
     "shell.menu": "メニュー",
@@ -152,6 +169,12 @@
     "shell.import.message": "メッセージ",
     "shell.import.copy": "すべてコピー",
     "shell.import.copied": "クリップボードにコピーしました",
+    "shell.log.kinds": "イベント種別",
+    "shell.log.kinds.all": "すべての種別",
+    "shell.log.kinds.some": "{n} / {total} 種別",
+    "shell.log.kinds.select_all": "すべて",
+    "shell.log.kinds.select_none": "なし",
+    "shell.log.export": "CSV エクスポート",
     "shell.undo.button": "元に戻す",
     "shell.undo.done": "元に戻しました",
     "shell.undo.runtime_reset": "設定を元に戻しました。実行状態はリセットされています",
@@ -198,6 +221,12 @@
     "shell.import.message": "消息",
     "shell.import.copy": "全部复制",
     "shell.import.copied": "已复制到剪贴板",
+    "shell.log.kinds": "事件种类",
+    "shell.log.kinds.all": "全部种类",
+    "shell.log.kinds.some": "{n} / {total} 种类",
+    "shell.log.kinds.select_all": "全选",
+    "shell.log.kinds.select_none": "全不选",
+    "shell.log.export": "导出 CSV",
     "shell.undo.button": "撤销",
     "shell.undo.done": "已恢复",
     "shell.undo.runtime_reset": "已恢复配置，运行状态已重置",
@@ -665,6 +694,97 @@
     return el;
   }
 
+  // ---------------------------------------------------------------- event log filter + CSV
+  // Same values as sme_sim_common.xlsx.FORMULA_PREFIXES (keep both in sync): text cells starting with one of
+  // these are written with a leading "'" so spreadsheet apps show them as text instead of evaluating them.
+  const FORMULA_PREFIXES = ["=", "+", "-", "@", "＠", "\t", "\r"];
+  function csvCell(v) {
+    let s = v == null ? "" : String(v);
+    if (typeof v === "string" && FORMULA_PREFIXES.some((p) => s.startsWith(p))) s = `'${s}`;
+    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  }
+  function downloadCsv(name, header, rows) {
+    const lines = (header ? [header] : []).concat(rows || []).map((r) => Array.from(r || [], csvCell).join(","));
+    const text = "﻿" + lines.map((l) => l + "\r\n").join("");
+    let file = String(name || "export");
+    if (!/\.csv$/i.test(file)) file += ".csv";
+    if (global.URL && global.URL.createObjectURL && global.Blob) {
+      const a = h("a", { href: global.URL.createObjectURL(new global.Blob([text], { type: "text/csv;charset=utf-8" })),
+        download: file, hidden: true });
+      doc.body.append(a);
+      a.click();
+      a.remove();
+      setTimeout(() => global.URL.revokeObjectURL(a.href), 1000);
+    }
+    return text;
+  }
+  // OCPP-style events carry only `level`; products with their own categories add `kind`.
+  function eventKind(ev) {
+    const k = ev && (ev.kind != null ? ev.kind : ev.level);
+    return k == null ? "" : String(k);
+  }
+  function stamp() { return new Date().toISOString().slice(0, 19).replace(/[-:T]/g, ""); }
+  function logFilter(host, opts) {
+    if (!feature("logFilter")) return null;
+    const o = opts || {};
+    const hide = new Set();  // hidden kinds, so a kind seen for the first time is shown
+    let kinds = [];
+    let events = [];
+    const sum = h("summary", { class: "sh-logf-sum" });
+    const list = h("div", { class: "sh-logf-list" });
+    const exp = h("button", { type: "button", class: "sh-logf-btn" }, t("shell.log.export"));
+    const el = h("div", { class: "sh-logf", role: "group", "aria-label": t("shell.log.kinds") },
+      h("details", { class: "sh-logf-kinds" }, sum, list), exp);
+    const shows = (ev) => !hide.has(eventKind(ev));
+    function render() {
+      const n = kinds.filter((k) => !hide.has(k)).length;
+      sum.textContent = n === kinds.length ? t("shell.log.kinds.all") : t("shell.log.kinds.some", { n, total: kinds.length });
+      list.replaceChildren(...kinds.map((k) => {
+        const cb = h("input", { type: "checkbox", value: k });
+        cb.checked = !hide.has(k);
+        return h("label", null, cb, ` ${k || "-"}`);
+      }), h("div", { class: "sh-logf-all" },
+        h("button", { type: "button", class: "sh-logf-btn", "data-all": "1" }, t("shell.log.kinds.select_all")),
+        h("button", { type: "button", class: "sh-logf-btn", "data-all": "0" }, t("shell.log.kinds.select_none"))));
+    }
+    const changed = () => { render(); if (o.onChange) o.onChange(ctl); };
+    list.addEventListener("change", (e) => {
+      const cb = e.target;
+      if (!cb.matches("input[type=checkbox]")) return;
+      if (cb.checked) hide.delete(cb.value); else hide.add(cb.value);
+      changed();
+    });
+    list.addEventListener("click", (e) => {
+      const b = e.target.closest("button[data-all]");
+      if (!b) return;
+      if (b.getAttribute("data-all") === "1") hide.clear(); else kinds.forEach((k) => hide.add(k));
+      changed();
+    });
+    function exportCsv() {
+      const row = o.row || ((ev) => [typeof ev.t === "number" ? new Date(ev.t * 1000).toISOString() : (ev.t || ""),
+        ev.level, eventKind(ev), ev.message]);
+      return downloadCsv(`${o.name || "events"}-${stamp()}`, o.columns || ["time", "level", "kind", "message"],
+        events.filter(shows).map(row));
+    }
+    exp.addEventListener("click", exportCsv);
+    const ctl = {
+      el, shows, exportCsv,
+      update(evs) {
+        events = Array.from(evs || []);
+        kinds = [...new Set(events.map(eventKind))].sort();
+        render();
+        return ctl;
+      },
+      filter: (evs) => Array.from(evs || events).filter(shows),
+      kinds: () => kinds.slice(),
+      hidden: () => [...hide],
+    };
+    const target = typeof host === "string" ? doc.getElementById(host) : host;
+    if (target) target.append(el);
+    render();
+    return ctl;
+  }
+
   // ---------------------------------------------------------------- features
   // Shell UI features appear automatically once the backend declares the capability; products may turn any off.
   const FEATURE_DEFAULTS = { dirty: true, undo: true, importResult: true, logFilter: true, behaviorEditor: true };
@@ -794,7 +914,7 @@
     version: COMMON_VERSION, vendors: {},
     themeItem, langItem, setLang, helpMenu, openAbout, setTheme, getTheme: () => theme, effectiveTheme,
     closeMenus: () => closeMenus(null, true),
-    feature, onMessage, refreshDirty, importResult, undoBar, undo,
+    feature, onMessage, refreshDirty, importResult, undoBar, undo, downloadCsv, eventKind, logFilter,
     get dirty() { return dirtyState.known ? dirtyState.dirty : null; },
     get lang() { return lang; },
   };
