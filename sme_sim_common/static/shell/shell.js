@@ -37,6 +37,14 @@
  *   Shell.helpMenu()                    ready-made Help menu built from links
  *   Shell.openAbout(), Shell.setTheme(t), Shell.getTheme(), Shell.closeMenus()
  *   Shell.feature(name)                 true when a shell UI feature is enabled (see init features)
+ *   Shell.importResult(result, {file, summary})  import result dialog: summary, Sheet / Row / Column / Message
+ *                                       table of every error and warning, "Copy all". `result` is the
+ *                                       POST /api/config/import JSON body (success or error) or an Error with
+ *                                       .errors. Uses error_details / warning_details when present, else parses
+ *                                       "<sheet> row N, column 'x': msg" / "line N: msg". Shown only when called
+ *                                       (the shell never watches requests), the importResult feature is on and
+ *                                       there is something to list. Returns a Promise of whether it was shown,
+ *                                       resolved when the dialog closes.
  *   Shell.onMessage(msg)                optional: hand every /ws message to the shell (the shell opens no WS);
  *                                       it reads `dirty` / `has_file` from the snapshot and {type: "dirty"} pushes
  *   Shell.refreshDirty()                re-read the unsaved state with one GET /api/state (call after a
@@ -79,6 +87,18 @@
     "shell.dirty.nofile.hint": "There is no config file to save to — use Save As / download to keep these changes",
     "shell.dirty.saved": "Configuration saved to {path}",
     "shell.dirty.save_failed": "Save failed: {error}",
+    "shell.import.title": "Import result",
+    "shell.import.failed": "Import failed: {n} error(s). The configuration was not changed.",
+    "shell.import.warned": "Imported with {n} warning(s).",
+    "shell.import.errors": "Errors ({n})",
+    "shell.import.warnings": "Warnings ({n})",
+    "shell.import.sheet": "Sheet",
+    "shell.import.row": "Row",
+    "shell.import.column": "Column",
+    "shell.import.message": "Message",
+    "shell.import.copy": "Copy all",
+    "shell.import.copied": "Copied to the clipboard",
+    "shell.import.copy_failed": "Could not copy to the clipboard",
   }, I18N.en || {});
   I18N.ja = Object.assign({
     "shell.menu": "メニュー",
@@ -109,6 +129,18 @@
     "shell.dirty.nofile.hint": "保存先の設定ファイルがありません — 変更を残すには「名前を付けて保存」/ ダウンロードを使ってください",
     "shell.dirty.saved": "設定を {path} に保存しました",
     "shell.dirty.save_failed": "保存に失敗しました: {error}",
+    "shell.import.title": "インポート結果",
+    "shell.import.failed": "インポートに失敗しました：エラー {n} 件。設定は変更されていません。",
+    "shell.import.warned": "警告 {n} 件でインポートしました。",
+    "shell.import.errors": "エラー（{n}）",
+    "shell.import.warnings": "警告（{n}）",
+    "shell.import.sheet": "シート",
+    "shell.import.row": "行",
+    "shell.import.column": "列",
+    "shell.import.message": "メッセージ",
+    "shell.import.copy": "すべてコピー",
+    "shell.import.copied": "クリップボードにコピーしました",
+    "shell.import.copy_failed": "クリップボードにコピーできませんでした",
   }, I18N.ja || {});
   I18N.zh = Object.assign({
     "shell.menu": "菜单",
@@ -139,6 +171,18 @@
     "shell.dirty.nofile.hint": "没有可写回的配置文件 — 请用另存为 / 下载保留这些更改",
     "shell.dirty.saved": "配置已保存到 {path}",
     "shell.dirty.save_failed": "保存失败：{error}",
+    "shell.import.title": "导入结果",
+    "shell.import.failed": "导入失败：{n} 个错误，配置未改变。",
+    "shell.import.warned": "已导入，有 {n} 个警告。",
+    "shell.import.errors": "错误（{n}）",
+    "shell.import.warnings": "警告（{n}）",
+    "shell.import.sheet": "工作表",
+    "shell.import.row": "行",
+    "shell.import.column": "列",
+    "shell.import.message": "消息",
+    "shell.import.copy": "全部复制",
+    "shell.import.copied": "已复制到剪贴板",
+    "shell.import.copy_failed": "无法复制到剪贴板",
   }, I18N.zh || {});
 
   // UI languages, labelled in their own language. "zh" is Simplified Chinese.
@@ -456,6 +500,83 @@
     if (footer) footer.querySelector(".sh-copy").textContent = copyright();
   }
 
+  // ---------------------------------------------------------------- import result dialog
+  // Products call Shell.importResult() with the import response; the shell never intercepts requests itself.
+  const IMPORT_ROW_RE = /^(.+?) row (\d+)(?:, column (['"])(.*?)\3)?: ([\s\S]*)$/;
+  const IMPORT_LINE_RE = /^line (\d+): ([\s\S]*)$/;
+  function parseImportMsg(text) {
+    let m = IMPORT_ROW_RE.exec(text);
+    if (m) return { sheet: m[1], row: Number(m[2]), column: m[3] ? m[4] : undefined, message: m[5] };
+    m = IMPORT_LINE_RE.exec(text);
+    if (m) return { sheet: "", line: Number(m[1]), message: m[2] };
+    return { sheet: "", message: text };
+  }
+  function importRows(texts, details) {
+    const list = (Array.isArray(texts) ? texts : []).map(String);
+    if (Array.isArray(details) && details.length === list.length) {
+      return list.map((text, i) => Object.assign({ text }, details[i] || { sheet: "", message: text }));
+    }
+    return list.map((text) => Object.assign({ text }, parseImportMsg(text)));
+  }
+  async function copyText(text, host) {
+    try { await global.navigator.clipboard.writeText(text); return true; } catch (e) { /* not a secure context */ }
+    const ta = h("textarea", { style: "position:fixed;opacity:0", "aria-hidden": "true" });
+    ta.value = text;
+    (host || doc.body).append(ta);
+    ta.select();
+    let ok = false;
+    try { ok = doc.execCommand("copy"); } catch (e) { ok = false; }
+    ta.remove();
+    return ok;
+  }
+  function importTable(kind, rows) {
+    if (!rows.length) return null;
+    const cell = (v) => h("td", null, v == null ? "" : String(v));
+    return [
+      h("p", { class: `sh-import-h ${kind}` }, t(`shell.import.${kind}`, { n: rows.length })),
+      h("div", { class: "sh-import-scroll" }, h("table", { class: "sh-import-table" },
+        h("thead", null, h("tr", null, ["sheet", "row", "column", "message"].map((k) => h("th", { scope: "col" }, t(`shell.import.${k}`))))),
+        h("tbody", null, rows.map((r) => h("tr", null, cell(r.sheet), cell(r.row != null ? r.row : r.line), cell(r.column),
+          h("td", { class: "sh-import-msg" }, r.path ? h("span", { class: "sh-import-path" }, `${r.path}: `) : null,
+            String(r.message != null ? r.message : r.text)))))))];
+  }
+  let importDlg = null;
+  function importResult(result, opts) {
+    const o = opts || {};
+    if (!feature("importResult")) return Promise.resolve(false);
+    const r = result || {};
+    let errors = importRows(r.errors, r.error_details);
+    const warnings = importRows(r.warnings, r.warning_details);
+    const failed = errors.length > 0 || (r.ok !== true && !!(r.error || r.message || r.detail));
+    if (failed && !errors.length) {
+      errors = importRows([r.error || r.message || (typeof r.detail === "string" ? r.detail : "")]);
+    }
+    if (!errors.length && !warnings.length) return Promise.resolve(false);
+    const summary = o.summary || (failed ? t("shell.import.failed", { n: errors.length }) : t("shell.import.warned", { n: warnings.length }));
+    const lines = [o.file ? `${summary} (${o.file})` : summary];
+    if (errors.length) lines.push("", t("shell.import.errors", { n: errors.length }), ...errors.map((x) => x.text));
+    if (warnings.length) lines.push("", t("shell.import.warnings", { n: warnings.length }), ...warnings.map((x) => x.text));
+    const copyBtn = h("button", { type: "button", class: "btn", id: "sh-import-copy" }, t("shell.import.copy"));
+    const dlg = h("dialog", { id: "sh-import-result", class: "sh-dialog sh-import", "aria-labelledby": "sh-import-title" },
+      h("form", { method: "dialog", class: "sh-import-body" },
+        h("h2", { id: "sh-import-title", class: "sh-import-title" }, t("shell.import.title")),
+        h("p", { id: "sh-import-summary", class: failed ? "sh-import-summary bad" : "sh-import-summary" }, summary),
+        o.file ? h("p", { class: "sh-import-file" }, String(o.file)) : null,
+        importTable("errors", errors),
+        importTable("warnings", warnings),
+        h("div", { class: "sh-import-btns" }, copyBtn, h("button", { class: "btn primary", value: "close" }, t("shell.close")))));
+    copyBtn.addEventListener("click", async () => {
+      const ok = await copyText(lines.join("\n"), dlg);
+      toast(ok ? t("shell.import.copied") : t("shell.import.copy_failed"), ok ? "ok" : "error");
+    });
+    if (importDlg) { if (importDlg.open) importDlg.close(); importDlg.replaceWith(dlg); } else doc.body.append(dlg);
+    importDlg = dlg;
+    return new Promise((resolve) => {
+      dlg.addEventListener("close", () => resolve(true), { once: true });
+      dlg.showModal();
+    });
+  }
+
   // ---------------------------------------------------------------- ready-made menus
   function themeItem() {
     return { id: "shell.theme", label: "shell.theme", submenu: THEMES.map((x) => ({
@@ -623,7 +744,7 @@
     version: COMMON_VERSION, vendors: {},
     themeItem, langItem, setLang, helpMenu, openAbout, setTheme, getTheme: () => theme, effectiveTheme,
     closeMenus: () => closeMenus(null, true),
-    feature, onMessage, refreshDirty,
+    feature, onMessage, refreshDirty, importResult,
     get dirty() { return dirtyState.known ? dirtyState.dirty : null; },
     get lang() { return lang; },
   };
