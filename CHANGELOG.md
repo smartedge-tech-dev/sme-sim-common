@@ -28,6 +28,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `Shell.onMessage(msg)` (snapshot + `{"type":"dirty"}`) or call `Shell.refreshDirty()` after their own
   save / import / PUT. `Shell.dirty` and the `shell:dirtychange` window event expose the state. Strings in
   en / ja / zh. Backends without `dirty` see no change.
+- Structured import errors: `sme_sim_common.xlsx.RowError` (`sheet`, `row?`, `column?`, `message`, `path?`,
+  `line?`), `RowMessage` (a `str` that also carries its `RowError` in `.detail`), `parse_row_error(msg)` and
+  `error_details(msgs)`. Plain product strings are parsed from `"<sheet> row N, column 'x': msg"` (column
+  optional) or `"line N: msg"`; anything else becomes `message`. `pydantic_errors()` keeps its text and adds
+  the sheet / row / column / pydantic `path`.
+- `POST /api/config/import`: `errors` / `warnings` stay `[str]` with unchanged text; failures also carry
+  `error_details` (top level and in `detail`), a success with warnings also carries `warning_details`. An
+  import hook that raises (EDE / YAML / JSON parse errors) now also reports `errors` / `error_details` (pydantic
+  `path`, YAML `line`); its `detail` stays the plain message text. `bad(..., errors=...)` adds `error_details`.
+- Shell: `Shell.importResult(result, {file, summary})` (`features.importResult`) shows an import result dialog
+  (`#sh-import-result`): summary, Sheet / Row / Column / Message table of every error and every warning, and
+  "Copy all". It reads `error_details` / `warning_details` and falls back to parsing the strings for older
+  backends. It only opens when the product calls it; the shell has no import entry of its own and does not
+  watch requests. Strings in en / ja / zh.
 
 ## [1.3.0] - 2026-11-28
 
