@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import tempfile
 import time
 from pathlib import Path
@@ -28,9 +29,34 @@ __all__ = [
     "splice_yaml_block",
     "replace_yaml_block",
     "replace_yaml_list_item",
+    "user_data_dir",
+    "default_config_path",
 ]
 
 M = TypeVar("M", bound=BaseModel)
+
+USER_CONFIG_NAME = "config.yaml"
+
+
+def user_data_dir(app_name: str) -> Path:
+    """Per-user data directory of a product: ``~/.<app_name>`` (not created here)."""
+    return Path.home() / f".{app_name}"
+
+
+def default_config_path(app_name: str, bundled: Union[str, Path, None]) -> Path:
+    """Config file used when a product is started without ``-c``: ``~/.<app_name>/config.yaml``.
+
+    When that file does not exist yet, its directory is created and ``bundled`` (the product's demo config) is
+    copied there, so Save never writes back to the bundled file (source tree, pip package or the temporary
+    extraction directory of a PyInstaller executable). An existing file is never overwritten. When ``bundled``
+    is ``None`` or missing, nothing is copied and the path is returned as is (it may not exist). No migration
+    from older locations is done. ``OSError`` from creating the directory or copying is not caught.
+    """
+    user = user_data_dir(app_name) / USER_CONFIG_NAME
+    if not user.exists() and bundled is not None and Path(bundled).is_file():
+        user.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(bundled, user)
+    return user
 
 
 class StrictModel(BaseModel):
