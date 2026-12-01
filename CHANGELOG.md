@@ -18,6 +18,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   recomputes it and every change is pushed as `{"type": "dirty", "dirty": bool}`. `make_base_app` adds `dirty` /
   `has_file` to the snapshot and installs `SaveTracker` (a 2xx `POST /api/config/save`, product route or not,
   calls `engine.mark_saved()`).
+- Shell: `Shell.init({features: {...}})` switches for shell UI features (`dirty`, `undo`, `importResult`,
+  `logFilter`, `behaviorEditor`; all on by default, unknown keys ignored with a console warning) and
+  `Shell.feature(name)`. A feature only appears when the backend declares the capability.
+- Shell: unsaved-changes marker (`features.dirty`). When `/api/state` reports `dirty` / `has_file`, a
+  "Unsaved" button (`#sh-dirty`) follows the header status area; clicking it runs `POST /api/config/save`
+  ("Not saved to file" + a hint when there is no config file). `beforeunload` asks while dirty. The shell opens
+  no WebSocket: it reads `/api/state` on init and after its own save; products may forward `/ws` messages with
+  `Shell.onMessage(msg)` (snapshot + `{"type":"dirty"}`) or call `Shell.refreshDirty()` after their own
+  save / import / PUT. `Shell.dirty` and the `shell:dirtychange` window event expose the state. Strings in
+  en / ja / zh. Backends without `dirty` see no change.
 
 ## [1.3.0] - 2026-11-28
 

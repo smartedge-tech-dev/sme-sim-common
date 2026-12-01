@@ -20,6 +20,9 @@
  *            the company behind the product: footer credit + contact link, About section, Help item.
  *            blurb / services are i18n keys (or plain text). Everything is optional except name.
  *     about: [[labelKey, value], ...]   extra rows for the About dialog
+ *     features: {dirty, undo, importResult, logFilter, behaviorEditor}  shell UI features, all on by default;
+ *            pass false to turn one off. Unknown keys are ignored with a console warning. A feature only shows
+ *            when the backend declares the capability (e.g. "dirty" needs a `dirty` field in /api/state).
  *     menus: [{id, label, items: [item]}]
  *     item:  {id, label, onClick | href (+download) | submenu: [item], checked, radio, disabled, title}
  *            or {separator: true}.  Labels are i18n keys (a missing key renders as-is).
@@ -33,6 +36,13 @@
  *   Shell.themeItem()                   ready-made "Theme > System/Light/Dark" menu item
  *   Shell.helpMenu()                    ready-made Help menu built from links
  *   Shell.openAbout(), Shell.setTheme(t), Shell.getTheme(), Shell.closeMenus()
+ *   Shell.feature(name)                 true when a shell UI feature is enabled (see init features)
+ *   Shell.onMessage(msg)                optional: hand every /ws message to the shell (the shell opens no WS);
+ *                                       it reads `dirty` / `has_file` from the snapshot and {type: "dirty"} pushes
+ *   Shell.refreshDirty()                re-read the unsaved state with one GET /api/state (call after a
+ *                                       product-side save / import / PUT config when not forwarding WS messages)
+ *   Shell.dirty                         true / false, or null while the backend has not declared `dirty`
+ *   window event "shell:dirtychange" {detail: {dirty, hasFile}} fires whenever the unsaved state changes.
  *   window event "shell:themechange" {detail: {theme, effective}} fires whenever colors change.
  */
 (function (global) {
@@ -62,6 +72,13 @@
     "shell.footer.by": "by",
     "shell.top": "Back to top",
     "shell.lang": "Language",
+    "shell.dirty": "Unsaved",
+    "shell.dirty.title": "The configuration has unsaved changes — click to save",
+    "shell.dirty.nofile": "Not saved to file",
+    "shell.dirty.nofile.title": "The configuration is not saved to a file (started without a config file)",
+    "shell.dirty.nofile.hint": "There is no config file to save to — use Save As / download to keep these changes",
+    "shell.dirty.saved": "Configuration saved to {path}",
+    "shell.dirty.save_failed": "Save failed: {error}",
   }, I18N.en || {});
   I18N.ja = Object.assign({
     "shell.menu": "メニュー",
@@ -85,6 +102,13 @@
     "shell.footer.by": "by",
     "shell.top": "ページの先頭へ",
     "shell.lang": "言語",
+    "shell.dirty": "未保存",
+    "shell.dirty.title": "設定に未保存の変更があります — クリックで保存",
+    "shell.dirty.nofile": "ファイル未保存",
+    "shell.dirty.nofile.title": "設定はファイルに保存されていません（設定ファイルなしで起動）",
+    "shell.dirty.nofile.hint": "保存先の設定ファイルがありません — 変更を残すには「名前を付けて保存」/ ダウンロードを使ってください",
+    "shell.dirty.saved": "設定を {path} に保存しました",
+    "shell.dirty.save_failed": "保存に失敗しました: {error}",
   }, I18N.ja || {});
   I18N.zh = Object.assign({
     "shell.menu": "菜单",
@@ -108,6 +132,13 @@
     "shell.footer.by": "by",
     "shell.top": "回到顶部",
     "shell.lang": "语言",
+    "shell.dirty": "未保存",
+    "shell.dirty.title": "配置有未保存的更改 — 点击保存",
+    "shell.dirty.nofile": "未保存到文件",
+    "shell.dirty.nofile.title": "配置尚未保存到文件（启动时未指定配置文件）",
+    "shell.dirty.nofile.hint": "没有可写回的配置文件 — 请用另存为 / 下载保留这些更改",
+    "shell.dirty.saved": "配置已保存到 {path}",
+    "shell.dirty.save_failed": "保存失败：{error}",
   }, I18N.zh || {});
 
   // UI languages, labelled in their own language. "zh" is Simplified Chinese.
@@ -463,6 +494,86 @@
     return el;
   }
 
+  // ---------------------------------------------------------------- features
+  // Shell UI features appear automatically once the backend declares the capability; products may turn any off.
+  const FEATURE_DEFAULTS = { dirty: true, undo: true, importResult: true, logFilter: true, behaviorEditor: true };
+  let features = Object.assign({}, FEATURE_DEFAULTS);
+  function setFeatures(f) {
+    features = Object.assign({}, FEATURE_DEFAULTS);
+    for (const k of Object.keys(f || {})) {
+      if (k in FEATURE_DEFAULTS) features[k] = f[k] !== false;
+      else if (global.console) global.console.warn(`Shell.init: unknown feature "${k}" ignored`);
+    }
+  }
+  function feature(name) { return !!features[name]; }
+
+  // ---------------------------------------------------------------- unsaved changes (dirty)
+  // The shell opens no WebSocket: it reads /api/state once on init and after its own save; products may forward
+  // their /ws messages with Shell.onMessage(). Backends without a `dirty` field keep `known` false: nothing shows.
+  const dirtyState = { known: false, dirty: false, hasFile: true };
+  let dirtyEl = null, dirtySaving = false, dirtyWired = false;
+  function renderDirty() {
+    if (!dirtyEl) return;
+    dirtyEl.hidden = !(feature("dirty") && dirtyState.known && dirtyState.dirty);
+    dirtyEl.disabled = dirtySaving;
+    dirtyEl.textContent = t(dirtyState.hasFile ? "shell.dirty" : "shell.dirty.nofile");
+    dirtyEl.title = t(dirtyState.hasFile ? "shell.dirty.title" : "shell.dirty.nofile.title");
+  }
+  function setDirty(dirty, hasFile) {
+    const before = `${dirtyState.known}/${dirtyState.dirty}/${dirtyState.hasFile}`;
+    dirtyState.known = true;
+    dirtyState.dirty = !!dirty;
+    if (typeof hasFile === "boolean") dirtyState.hasFile = hasFile;
+    renderDirty();
+    if (before !== `${dirtyState.known}/${dirtyState.dirty}/${dirtyState.hasFile}`) {
+      global.dispatchEvent(new CustomEvent("shell:dirtychange", { detail: { dirty: dirtyState.dirty, hasFile: dirtyState.hasFile } }));
+    }
+  }
+  function readState(s) {  // /api/state body or the /ws snapshot's data
+    if (s && typeof s === "object" && typeof s.dirty === "boolean") setDirty(s.dirty, s.has_file);
+  }
+  function onMessage(msg) {
+    if (!msg || typeof msg !== "object" || !feature("dirty")) return;
+    if (msg.type === "snapshot") readState(msg.data);
+    else if (msg.type === "dirty" && typeof msg.dirty === "boolean") setDirty(msg.dirty);
+  }
+  function refreshDirty() {
+    if (!feature("dirty") || !global.fetch) return Promise.resolve();
+    return global.fetch("/api/state", { headers: { Accept: "application/json" } })
+      .then((r) => (r.ok ? r.json() : null)).then(readState).catch(() => { /* old or product-specific backend */ });
+  }
+  function errorText(body, status) {
+    const d = body && body.detail;
+    if (typeof d === "string") return d;
+    if (d && typeof d.message === "string") return d.message;
+    return `HTTP ${status}`;
+  }
+  function saveDirty() {
+    if (dirtySaving) return;
+    // No Save As in the shell: without a config file only explain where the product's Save As / download is.
+    if (!dirtyState.hasFile) { toast(t("shell.dirty.nofile.hint"), "info"); return; }
+    dirtySaving = true;
+    renderDirty();
+    global.fetch("/api/config/save", { method: "POST" })
+      .then((r) => r.json().catch(() => null).then((body) => {
+        if (!r.ok) throw new Error(errorText(body, r.status));
+        toast(t("shell.dirty.saved", { path: (body && body.path) || "" }), "ok");
+      }))
+      .catch((e) => toast(t("shell.dirty.save_failed", { error: e.message || String(e) }), "error"))
+      .then(() => { dirtySaving = false; renderDirty(); return refreshDirty(); });
+  }
+  function initDirty() {
+    if (!feature("dirty")) return;
+    if (!dirtyWired) {
+      dirtyWired = true;
+      // The browser shows its own text; asked only while the backend reports unsaved changes.
+      global.addEventListener("beforeunload", (e) => {
+        if (feature("dirty") && dirtyState.known && dirtyState.dirty) { e.preventDefault(); e.returnValue = ""; }
+      });
+    }
+    refreshDirty();
+  }
+
   // ---------------------------------------------------------------- init
   function init(options) {
     // Help menu helpers read cfg.links, so merge links before menus are built by the caller.
@@ -470,6 +581,7 @@
     cfg.links = cfg.links || {};
     const menus = typeof cfg.menus === "function" ? cfg.menus() : cfg.menus;
     cfg.menus = menus || [];
+    setFeatures(cfg.features);
 
     const burger = h("button", { type: "button", class: "sh-burger", "aria-expanded": "false", "aria-controls": "sh-nav",
       "aria-label": t("shell.menu") }, h("span"), h("span"));
@@ -478,7 +590,10 @@
         h("a", { class: "sh-brand", href: cfg.links.home || "./", "aria-label": cfg.product }, brand()),
         h("nav", { class: "sh-nav", id: "sh-nav", "aria-label": t("shell.menu") }, renderMenus()),
         h("div", { class: "sh-status" }),
+        dirtyEl = h("button", { type: "button", id: "sh-dirty", class: "sh-dirty", "aria-live": "polite" }),
         burger));
+    dirtyEl.hidden = true;
+    dirtyEl.addEventListener("click", (e) => { e.stopPropagation(); saveDirty(); });
     burger.addEventListener("click", (e) => {
       e.stopPropagation();
       const open = !header.classList.contains("nav-open");
@@ -498,6 +613,8 @@
     const onMq = () => closeMenus(null, true);
     if (mqMobile.addEventListener) mqMobile.addEventListener("change", onMq);
     applyI18n(doc);
+    renderDirty();
+    initDirty();
     return header;
   }
 
@@ -506,6 +623,8 @@
     version: COMMON_VERSION, vendors: {},
     themeItem, langItem, setLang, helpMenu, openAbout, setTheme, getTheme: () => theme, effectiveTheme,
     closeMenus: () => closeMenus(null, true),
+    feature, onMessage, refreshDirty,
+    get dirty() { return dirtyState.known ? dirtyState.dirty : null; },
     get lang() { return lang; },
   };
 })(window);
