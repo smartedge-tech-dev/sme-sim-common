@@ -22,7 +22,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Protocol, Union, runtime_checkable
 
-from .config import dump_yaml
+from .config import atomic_write_text, dump_yaml
 
 __all__ = ["EngineProtocol", "BaseEngine"]
 
@@ -78,6 +78,15 @@ class BaseEngine(abc.ABC):
     * ``stats_snapshot() -> dict | None``: per-interface counters pushed as ``{"type": "stats"}`` every
       ``stats_interval`` seconds while someone is subscribed (``None`` = no stats).
     * ``snapshot() -> dict`` (required): the full state for ``GET /api/state`` and ``/ws``.
+    * ``is_dirty() -> bool``: whether the running config differs from the saved file (default: text comparison
+      of ``config_text`` with ``saved_text``; ``saved_text is None`` = never saved / no file = dirty). Override
+      to compare parsed models instead (e.g. masked secrets).
+
+    Unsaved-changes tracking: ``saved_text`` is the config text last known to be on disk (the loaded
+    ``config_text`` at start when ``config_path`` is set, else ``None``). :meth:`reload` recomputes ``dirty``;
+    :meth:`mark_saved` / :meth:`mark_dirty` / :meth:`config_changed` / :meth:`save_config` update it. Every
+    change of ``dirty`` is broadcast as ``{"type": "dirty", "dirty": bool}``. Runtime values (simulated values,
+    run / pause, time scale) never make the config dirty.
 
     Run / pause, time scale and tick length are read from ``config.simulation`` (``running`` / ``time_scale`` /
     ``tick_seconds``) when the config has them, else from the class defaults.
@@ -116,6 +125,9 @@ class BaseEngine(abc.ABC):
         self._install(self._build(config))
         self.config = config
         self.config_text = config_text if config_text is not None else self.dump_config(config)
+        #: Config text last written to / read from the config file; ``None`` = no file (always dirty).
+        self.saved_text: Optional[str] = self.config_text if self.config_path is not None else None
+        self._dirty_last: bool = self.dirty
 
     # ------------------------------------------------------------ hooks
 
@@ -152,6 +164,52 @@ class BaseEngine(abc.ABC):
     def stats_snapshot(self) -> Optional[Dict[str, Any]]:
         return None
 
+    def is_dirty(self) -> bool:
+        """Default dirty test: the running ``config_text`` differs from ``saved_text`` (or nothing was saved)."""
+        return self.saved_text is None or self.config_text != self.saved_text
+
+    # ------------------------------------------------------------ unsaved changes
+
+    @property
+    def dirty(self) -> bool:
+        """True when Save would change the config file (see :meth:`is_dirty`)."""
+        return bool(self.is_dirty())
+
+    def _update_dirty(self) -> None:
+        """Broadcast ``{"type": "dirty"}`` when ``dirty`` changed since the last broadcast."""
+        d = self.dirty
+        if d != self._dirty_last:
+            self._dirty_last = d
+            self.publish({"type": "dirty", "dirty": d})
+
+    def mark_saved(self) -> None:
+        """The running ``config_text`` is now on disk (idempotent)."""
+        self.saved_text = self.config_text
+        self._update_dirty()
+
+    def mark_dirty(self) -> None:
+        """Force the dirty state although the text was not edited (e.g. command line overrides at start)."""
+        self.saved_text = None
+        self._update_dirty()
+
+    def config_changed(self) -> None:
+        """The config objects were changed in place: re-dump ``config_text`` and broadcast a dirty change."""
+        self.config_text = self.dump_config(self.config)
+        self._update_dirty()
+
+    def save_config(self, path: Optional[Union[str, Path]] = None) -> Path:
+        """Write ``config_text`` atomically to ``path`` (default ``config_path``; a given path becomes the new
+        ``config_path``), then :meth:`mark_saved`. Raises ``ValueError`` without a path, ``OSError`` on write
+        errors."""
+        target = Path(path) if path is not None else self.config_path
+        if target is None:
+            raise ValueError("no config file; give a path to save to")
+        atomic_write_text(target, self.config_text)
+        self.config_path = target
+        self.log_event("config", f"configuration saved to {target}")
+        self.mark_saved()
+        return target
+
     # ------------------------------------------------------------ reload
 
     async def reload(self, config: Any, text: Optional[str] = None) -> None:
@@ -177,6 +235,7 @@ class BaseEngine(abc.ABC):
             self._sync_simulation()
         self.log_event("config", "configuration reloaded")
         self.publish({"type": "reload"})
+        self._update_dirty()
 
     def _sync_simulation(self) -> None:
         sim = getattr(self.config, "simulation", None)

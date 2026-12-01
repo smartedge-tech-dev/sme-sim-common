@@ -15,7 +15,7 @@ from pydantic import ValidationError
 from starlette.exceptions import HTTPException
 from starlette.staticfiles import StaticFiles
 
-__all__ = ["COMMON_PREFIX", "STATIC_DIR", "VERSION_TOKEN", "FEATURES", "MAX_IMPORT_BYTES", "mount_common", "mount_product_static",
+__all__ = ["SaveTracker", "COMMON_PREFIX", "STATIC_DIR", "VERSION_TOKEN", "FEATURES", "MAX_IMPORT_BYTES", "mount_common", "mount_product_static",
            "bad", "error_response", "make_base_app"]
 
 #: URL prefix of the shared assets. Deliberately not nested under the product's ``/static`` (Starlette matches
@@ -79,6 +79,37 @@ def error_response(request, exc: HTTPException):
     if isinstance(detail, dict) and "errors" in detail:
         body["errors"] = detail["errors"]
     return JSONResponse(body, status_code=exc.status_code, headers=exc.headers)
+
+
+class SaveTracker:
+    """Pure ASGI middleware: a 2xx ``POST /api/config/save`` calls ``engine.mark_saved()``, whoever implements
+    the route (the common one or a product's replacement), so the unsaved-changes flag always clears. Skipped
+    when ``config_text`` changed while the save ran (the written text is no longer the running one) or the
+    engine has no ``mark_saved``. ``make_base_app`` installs it; ``mark_saved`` must be idempotent."""
+
+    path = "/api/config/save"
+
+    def __init__(self, app: Any, engine: Any) -> None:
+        self.app = app
+        self.engine = engine
+
+    async def __call__(self, scope, receive, send) -> None:
+        mark = getattr(self.engine, "mark_saved", None)
+        if (mark is None or scope["type"] != "http" or scope.get("method") != "POST"
+                or scope.get("path") != self.path):
+            await self.app(scope, receive, send)
+            return
+        text = getattr(self.engine, "config_text", None)  # the text the route is about to write
+        status: dict = {}
+
+        async def send_status(msg) -> None:
+            if msg["type"] == "http.response.start":
+                status["code"] = msg["status"]
+            await send(msg)
+
+        await self.app(scope, receive, send_status)
+        if 200 <= status.get("code", 0) < 300 and getattr(self.engine, "config_text", None) == text:
+            mark()
 
 
 def _list_item_model(model_cls, attr: str):
@@ -202,7 +233,18 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
     from .xlsx import XlsxUnavailable, to_yaml
 
     model_cls = config_model or type(engine.config)
-    save_path = config_path if config_path is not None else getattr(engine, "config_path", None)
+
+    def save_target():  # read per request: save_config(path) may have moved the engine to a new file
+        return config_path if config_path is not None else getattr(engine, "config_path", None)
+
+    def state_snapshot() -> Any:
+        """``engine.snapshot()`` plus ``dirty`` / ``has_file`` for engines that track unsaved changes."""
+        data = engine.snapshot()
+        if isinstance(data, dict) and hasattr(engine, "dirty"):
+            data = dict(data)
+            data.setdefault("dirty", bool(engine.dirty))
+            data.setdefault("has_file", save_target() is not None)
+        return data
     static = Path(static_dir) if static_dir is not None else None
     item_model = device_model or _list_item_model(model_cls, devices_attr)
     unknown = set(features or {}) - set(FEATURES)
@@ -246,7 +288,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                             headers={"Cache-Control": "no-store"})
 
     async def api_state(request: Request):
-        return JSONResponse(engine.snapshot())
+        return JSONResponse(state_snapshot())
 
     async def config_get(request: Request):
         return yaml_response(engine.config_text)
@@ -260,7 +302,8 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
         await apply(cfg, text)
         return JSONResponse({"ok": True})
 
-    async def config_save(request: Request):
+    async def config_save(request: Request):  # SaveTracker calls engine.mark_saved() on success
+        save_path = save_target()
         if not save_path:
             raise bad(400, "no config file (started without -c); nothing to save to")
         try:
@@ -573,7 +616,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
 
         def snap() -> dict:
             nonlocal seen
-            data = engine.snapshot()
+            data = state_snapshot()
             seen = max((e.get("seq", 0) for e in data.get("events", []) if isinstance(e, dict)), default=seen)
             return {"type": "snapshot", "data": data}
 
@@ -634,6 +677,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                   exception_handlers={HTTPException: error_response})
     app.state.engine = engine
     app.state.features = on
+    app.add_middleware(SaveTracker, engine=engine)
     mount_common(app)
     if static is not None:
         mount_product_static(app, static)

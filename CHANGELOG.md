@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   is copied there, an existing file is never overwritten, nothing is copied when `bundled` is missing). No
   migration from older locations.
 - `shell.css`: `--bg` token (`var(--surface)`) in the light, dark and `prefers-color-scheme: dark` blocks.
+- Unsaved-changes tracking (backend): `BaseEngine.saved_text` / `dirty` (hook `is_dirty()`, default text
+  comparison) / `mark_saved()` / `mark_dirty()` / `config_changed()` / `save_config(path=None)`; `reload()`
+  recomputes it and every change is pushed as `{"type": "dirty", "dirty": bool}`. `make_base_app` adds `dirty` /
+  `has_file` to the snapshot and installs `SaveTracker` (a 2xx `POST /api/config/save`, product route or not,
+  calls `engine.mark_saved()`).
 
 ## [1.3.0] - 2026-11-28
 
