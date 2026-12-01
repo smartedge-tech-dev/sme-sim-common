@@ -185,6 +185,26 @@ claude mcp add --transport http sme-ocpp-sim http://127.0.0.1:8082/mcp
 - `logs.setup_logging(verbose=, log_format="text"|"json")`；`add_common_args(..., log_format=True)` 增加
   `--log-format`。详见英文 README。
 
+### 可选 token 鉴权
+
+默认关闭；不设 token 时行为完全不变。`add_common_args` 增加 `--token`（默认取 `$SME_SIM_TOKEN`，参数优先），
+`run_web` 随之用 `sme_sim_common.auth.TokenAuthMiddleware` 包装应用（纯 ASGI，覆盖 HTTP 与 WebSocket，
+即 UI、HTTP API、`/ws`、`/mcp` 都受保护；`GET /healthz` 放行）：
+
+```bash
+sme-x-sim --host 0.0.0.0 --token "$(openssl rand -hex 16)"
+docker run -p 8090:8090 -e SME_SIM_TOKEN=change-me <image>
+```
+
+- 脚本 / MCP 客户端发送 `Authorization: Bearer <token>`。
+- 浏览器首次打开 `http://host:port/?token=<token>`：校验通过后写入 HttpOnly、SameSite=Strict 的 Cookie
+  （`sme_sim_token_<port>`），再 302 到去掉 token 的 URL。没有 Cookie 的浏览器看到一个简单的 token 输入页，
+  其它客户端得到 `401`（`{"detail", "error"}`）。自动打开浏览器时 URL 已带 `?token=`。
+- WebSocket：无 token / token 错误，或 `Origin` 与 Host 不同源，以 `1008` 关闭（Origin 检查只在设了 token 时生效）。
+- uvicorn access log 中的 `token=` 被 mask 为 `token=***`。
+- token 只保护 Web UI / HTTP API 端口，不覆盖产品自己的其它端口（Modbus TCP、BACnet/IP、OCPP 的 Mini CSMS 等）。
+  不经 `run_web` 启动的产品自行包装：`app = TokenAuthMiddleware(app, token)`。
+
 ### 迁移注意事项
 
 - `state` 是 `BaseEngine` 的实例属性（`_build` 的结果）；子类不能定义 `state()` 方法。

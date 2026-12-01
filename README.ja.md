@@ -189,6 +189,27 @@ claude mcp add --transport http sme-ocpp-sim http://127.0.0.1:8082/mcp
 - `logs.setup_logging(verbose=, log_format="text"|"json")`。`add_common_args(..., log_format=True)` で
   `--log-format` が増える。詳細は英語版 README を参照。
 
+### 任意のトークン認証
+
+既定はオフで、トークン未指定なら挙動は一切変わらない。`add_common_args` が `--token`（既定は
+`$SME_SIM_TOKEN`、フラグ優先）を追加し、`run_web` がアプリを `sme_sim_common.auth.TokenAuthMiddleware` で包む
+（純 ASGI、HTTP と WebSocket の両方。UI・HTTP API・`/ws`・`/mcp` を保護し、`GET /healthz` は素通し）。
+
+```bash
+sme-x-sim --host 0.0.0.0 --token "$(openssl rand -hex 16)"
+docker run -p 8090:8090 -e SME_SIM_TOKEN=change-me <image>
+```
+
+- スクリプト / MCP クライアントは `Authorization: Bearer <token>` を送る。
+- ブラウザは一度 `http://host:port/?token=<token>` を開く。検証後、HttpOnly・SameSite=Strict の Cookie
+  （`sme_sim_token_<port>`）に保存し、token を除いた URL へ 302 する。Cookie のないブラウザには簡単な入力ページ、
+  それ以外のクライアントには `401`（`{"detail", "error"}`）を返す。自動で開くブラウザの URL には `?token=` が付く。
+- WebSocket：トークンなし・不一致、または `Origin` が同一ホストでない場合は `1008` で close（Origin チェックは
+  トークン設定時のみ）。
+- uvicorn のアクセスログでは `token=` を `token=***` にマスクする。
+- トークンが守るのは Web UI / HTTP API のポートだけで、製品の他のポート（Modbus TCP・BACnet/IP・OCPP の
+  Mini CSMS など）は対象外。`run_web` を使わない製品は `app = TokenAuthMiddleware(app, token)` で自分で包む。
+
 ### 移行時の注意
 
 - `state` は `BaseEngine` のインスタンス属性（`_build` の結果）です。サブクラスで `state()` メソッドを定義してはいけません。

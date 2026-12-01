@@ -26,7 +26,9 @@ def add_common_args(ap: argparse.ArgumentParser, *, default_http_port: int, app_
     its own default port (series port table in the README); ``app_name`` is the dist name (``sme-modbus-sim``).
     ``open_browser`` is the default of ``args.no_browser`` (inverted): ``False`` = only ``--browser`` opens it.
     ``log_format=True`` adds ``--log-format {text,json}`` (default ``None`` = not given, so a config file value can
-    apply; pass the result to :func:`sme_sim_common.logs.setup_logging`)."""
+    apply; pass the result to :func:`sme_sim_common.logs.setup_logging`).
+    ``--token`` (default ``$SME_SIM_TOKEN``, the flag wins; ``None`` when neither is set) turns on the optional
+    token authentication of :func:`run_web` (:mod:`sme_sim_common.auth`)."""
     if version is not None:
         ap.add_argument("--version", action="version", version=f"{app_name} {version}")
     ap.add_argument("-c", "--config", help="YAML / JSON config file")
@@ -47,6 +49,10 @@ def add_common_args(ap: argparse.ArgumentParser, *, default_http_port: int, app_
         ap.add_argument("--templates-dir",
                         help=f"user template directory (default: ${env} or ~/.{app_name}/templates)")
     ap.add_argument("-v", "--verbose", action="store_true", help="debug logging")
+    from .auth import TOKEN_ENV, env_token
+
+    ap.add_argument("--token", default=env_token(), metavar="TOKEN",
+                    help=f"require this token for the web UI / HTTP API (default: ${TOKEN_ENV}; off when unset)")
     if log_format:
         from .logs import LOG_FORMATS
 
@@ -67,17 +73,34 @@ def run_web(app: Any, args: argparse.Namespace, *, name: Optional[str] = None, d
     """Serve ``app`` with uvicorn (``log_level="warning"``) on ``args.host`` / ``args.http_port``.
 
     Prints the URL, warns when the host is not loopback (the UI has no authentication) and opens the browser
-    unless ``--no-browser``. With ``args.log_format == "json"`` uvicorn keeps no handlers of its own, so its logs
+    unless ``--no-browser``. With ``args.token`` (``--token`` / ``$SME_SIM_TOKEN``) the app is wrapped in
+    :class:`sme_sim_common.auth.TokenAuthMiddleware`, ``token=`` is masked in the uvicorn access log and the
+    browser is opened on ``?token=...``. With ``args.log_format == "json"`` uvicorn keeps no handlers of its own, so its logs
     go through the root handler of :func:`sme_sim_common.logs.setup_logging` (JSON too)."""
     import uvicorn
 
     url = browser_url(args.host, args.http_port)
-    print(f"{name + ' ' if name else ''}web UI: {url}", flush=True)
+    token = getattr(args, "token", None)
+    open_url = url
+    if token:
+        from urllib.parse import quote
+
+        from .auth import TokenAuthMiddleware, install_access_log_filter
+
+        app = TokenAuthMiddleware(app, token)
+        install_access_log_filter()
+        open_url = f"{url}?token={quote(token, safe='')}"
+    print(f"{name + ' ' if name else ''}web UI: {url}" + (" (token required)" if token else ""), flush=True)
     if args.host not in LOCAL_HOSTS:
-        print(f"WARNING: the web UI listens on {args.host}, reachable from other hosts; it has no "
-              f"authentication. Use --host 127.0.0.1 unless you need LAN access.", file=sys.stderr, flush=True)
+        if token:
+            print(f"WARNING: the web UI listens on {args.host}, reachable from other hosts. The token protects "
+                  f"only the web UI / HTTP API on this port, not the simulator's other ports.",
+                  file=sys.stderr, flush=True)
+        else:
+            print(f"WARNING: the web UI listens on {args.host}, reachable from other hosts; it has no "
+                  f"authentication. Use --host 127.0.0.1 unless you need LAN access.", file=sys.stderr, flush=True)
     if not getattr(args, "no_browser", False):
-        threading.Timer(delay, lambda: webbrowser.open(url)).start()
+        threading.Timer(delay, lambda: webbrowser.open(open_url)).start()
     extra = {"log_config": None} if getattr(args, "log_format", None) == "json" else {}
     uvicorn.run(app, host=args.host, port=args.http_port, log_level="warning", **extra)
 
