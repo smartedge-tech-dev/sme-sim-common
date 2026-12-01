@@ -143,3 +143,29 @@ def test_failed_save_keeps_dirty(eng):
         eng.mark_dirty()
         c.post("/api/config/save")
         assert eng.dirty is True
+
+
+def test_redump_formatting_only_is_not_dirty(tmp_path):
+    import yaml
+    f = tmp_path / "site.yaml"
+    dumped = Engine(parse_text(YAML, Config)).config_text
+    flow = yaml.safe_dump(yaml.safe_load(dumped), default_flow_style=True)  # same data, other layout
+    e = Engine(parse_text(YAML, Config), config_text=flow, config_path=f)
+    e.config_changed()  # re-dump (masking / to_yaml): only the formatting changes
+    assert e.config_text == dumped and e.config_text != e.saved_text and not e.dirty
+    asyncio.run(e.reload(parse_text(YAML, Config)))
+    assert not e.dirty
+
+
+def test_unparsable_text_falls_back_to_text_comparison(eng):
+    eng.saved_text = "a: ["
+    assert eng.dirty
+
+
+def test_put_comment_only_is_dirty_then_save_clears(client):
+    c, eng = client
+    assert c.put("/api/config", content=YAML.replace("# site comment", "# edited comment")).status_code == 200
+    assert c.get("/api/state").json()["dirty"] is True
+    assert c.post("/api/config/save").status_code == 200
+    assert c.get("/api/state").json()["dirty"] is False
+    assert "# edited comment" in eng.config_path.read_text(encoding="utf-8")

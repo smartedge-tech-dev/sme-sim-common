@@ -112,6 +112,15 @@ class SaveTracker:
             mark()
 
 
+def _same_yaml(a: str, b: str) -> bool:
+    """Both texts parse to the same YAML data (False when either does not parse)."""
+    import yaml
+    try:
+        return yaml.safe_load(a) == yaml.safe_load(b)
+    except yaml.YAMLError:
+        return False
+
+
 def _list_item_model(model_cls, attr: str):
     """The pydantic item model of ``model_cls.<attr>: List[Item]`` (``Optional`` unwrapped), or ``None``."""
     from typing import get_args
@@ -299,7 +308,12 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             cfg = parse_text(text, model_cls)
         except (yaml.YAMLError, ValueError) as e:  # pydantic ValidationError is a ValueError
             raise bad(400, e) from None
+        before = engine.config_text
         await apply(cfg, text)
+        if text != before and text != getattr(engine, "saved_text", None) and _same_yaml(text, before):
+            mark = getattr(engine, "mark_dirty", None)
+            if mark is not None:  # comment / formatting-only edit: invisible to the parsed comparison
+                mark()
         return JSONResponse({"ok": True})
 
     async def config_save(request: Request):  # SaveTracker calls engine.mark_saved() on success

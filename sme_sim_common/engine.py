@@ -22,11 +22,15 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Protocol, Union, runtime_checkable
 
+import yaml
+
 from .config import atomic_write_text, dump_yaml
 
 __all__ = ["EngineProtocol", "BaseEngine"]
 
 log = logging.getLogger("sme_sim_common.engine")
+
+_UNPARSABLE = object()
 
 
 @runtime_checkable
@@ -78,8 +82,8 @@ class BaseEngine(abc.ABC):
     * ``stats_snapshot() -> dict | None``: per-interface counters pushed as ``{"type": "stats"}`` every
       ``stats_interval`` seconds while someone is subscribed (``None`` = no stats).
     * ``snapshot() -> dict`` (required): the full state for ``GET /api/state`` and ``/ws``.
-    * ``is_dirty() -> bool``: whether the running config differs from the saved file (default: text comparison
-      of ``config_text`` with ``saved_text``; ``saved_text is None`` = never saved / no file = dirty). Override
+    * ``is_dirty() -> bool``: whether the running config differs from the saved file (default: compares
+      ``config_text`` with ``saved_text`` as parsed YAML data; ``saved_text is None`` = never saved / no file = dirty). Override
       to compare parsed models instead (e.g. masked secrets).
 
     Unsaved-changes tracking: ``saved_text`` is the config text last known to be on disk (the loaded
@@ -165,8 +169,30 @@ class BaseEngine(abc.ABC):
         return None
 
     def is_dirty(self) -> bool:
-        """Default dirty test: the running ``config_text`` differs from ``saved_text`` (or nothing was saved)."""
-        return self.saved_text is None or self.config_text != self.saved_text
+        """Default dirty test: nothing saved (``saved_text is None``), or ``config_text`` and ``saved_text`` parse
+        to different YAML data. Comparing parsed data, not text, keeps a re-dump (masking, ``to_yaml`` of a
+        device edit) that only changes formatting from looking dirty; texts that do not parse are compared as
+        text. Comment-only edits are flagged by the caller with :meth:`mark_dirty` (``PUT /api/config`` does)."""
+        if self.saved_text is None:
+            return True
+        if self.config_text == self.saved_text:
+            return False
+        a, b = self._parsed(self.config_text), self._parsed(self.saved_text)
+        if a is _UNPARSABLE or b is _UNPARSABLE:
+            return True
+        return a != b
+
+    def _parsed(self, text: str) -> Any:
+        """``yaml.safe_load(text)`` cached by text (the dirty test runs on every snapshot)."""
+        cache = self.__dict__.setdefault("_parse_cache", {})
+        if text not in cache:
+            try:
+                cache[text] = yaml.safe_load(text)
+            except yaml.YAMLError:
+                cache[text] = _UNPARSABLE
+            while len(cache) > 4:
+                cache.pop(next(iter(cache)))
+        return cache[text]
 
     # ------------------------------------------------------------ unsaved changes
 
