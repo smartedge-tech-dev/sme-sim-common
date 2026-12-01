@@ -349,8 +349,18 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
         return JSONResponse({"status": "ok", "name": title, "version": version, "common_version": common_version},
                             headers={"Cache-Control": "no-store"})
 
+    def state() -> dict:
+        # Snapshot + event history: engines whose snapshot() carries no ``events`` (e.g. one overriding it) get
+        # ``engine.event_history()`` added; events a product already put in its snapshot are never replaced.
+        data = state_snapshot()
+        history = getattr(engine, "event_history", None)
+        if isinstance(data, dict) and "events" not in data and callable(history):
+            data = dict(data)
+            data.setdefault("events", history())
+        return data
+
     async def api_state(request: Request):
-        return JSONResponse(state_snapshot())
+        return JSONResponse(state())
 
     async def config_get(request: Request):
         return yaml_response(engine.config_text)
@@ -748,7 +758,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
 
         def snap() -> dict:
             nonlocal seen
-            data = state_snapshot()
+            data = state()
             seen = max((e.get("seq", 0) for e in data.get("events", []) if isinstance(e, dict)), default=seen)
             return {"type": "snapshot", "data": data}
 

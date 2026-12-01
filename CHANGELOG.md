@@ -56,6 +56,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   may be a token string, then the shell POSTs `/api/undo/{token}` and reports "Restored" or "Configuration
   restored; runtime state was reset") and `Shell.undo(token)`. Strings in en / ja / zh. The shell never shows
   the bar by itself.
+- Event log filter + CSV (1.4 E). The shell has no log pane, so nothing is injected into a product's own log
+  panel: `Shell.logFilter(host, opts)` returns a mountable toolbar (`features.logFilter`; `null` when off) with a
+  kind multi-select (`kind`, else `level`; kinds that appear later are shown by default) and Export CSV, plus
+  `ctl.update(events)` / `ctl.shows(ev)` / `ctl.filter(events)` / `ctl.exportCsv()`. `Shell.eventKind(ev)`.
+  `Shell.downloadCsv(name, header, rows)` writes UTF-8 BOM + CRLF + RFC 4180 quoting and prefixes text cells
+  starting with one of `xlsx.FORMULA_PREFIXES` with `'`. Strings in en / ja / zh.
+- `GET /api/state` and the first `/ws` snapshot add `events` from `engine.event_history()` when the engine's
+  `snapshot()` has none (e.g. engines overriding `snapshot()`); events a snapshot already has are kept as is.
 
 ## [1.3.0] - 2026-11-28
 

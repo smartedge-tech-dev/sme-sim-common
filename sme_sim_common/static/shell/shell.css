@@ -234,6 +234,23 @@ body.sh-tool .sh-by { overflow: hidden; text-overflow: ellipsis; white-space: no
 .sh-undo-btn:hover { background: var(--accent-weak); }
 .sh-undo-btn:disabled { opacity: .5; cursor: default; }
 
+/* ------------------------------------------------------------------ event log filter (Shell.logFilter) */
+.sh-logf { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: var(--ink); }
+.sh-logf-kinds { position: relative; }
+.sh-logf-sum { cursor: pointer; padding: 3px 8px; border: 1px solid var(--line); background: var(--surface); }
+.sh-logf-list {
+  position: absolute; z-index: 30; top: 100%; left: 0; margin-top: 2px; min-width: 180px; max-height: 260px;
+  overflow: auto; display: flex; flex-direction: column; gap: 2px; padding: 6px 8px;
+  background: var(--surface); border: 1px solid var(--line); box-shadow: var(--menu-shadow);
+}
+.sh-logf-list label { display: flex; align-items: center; gap: 4px; white-space: nowrap; cursor: pointer; }
+.sh-logf-all { display: flex; gap: 6px; margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--line); }
+.sh-logf-btn {
+  padding: 3px 8px; font: inherit; color: var(--accent); background: transparent;
+  border: 1px solid var(--accent); cursor: pointer;
+}
+.sh-logf-btn:hover { background: var(--accent-weak); }
+
 /* ------------------------------------------------------------------ narrow screens */
 @media (max-width: 1000px) {
   .sh-headin { gap: 12px; padding: 0 16px; }
