@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- `sme_sim_common.config`: `user_data_dir(app_name)` (`~/.<app_name>`) and `default_config_path(app_name,
+  bundled)` (`~/.<app_name>/config.yaml`; on the first run the directory is created and the bundled demo config
+  is copied there, an existing file is never overwritten, nothing is copied when `bundled` is missing). No
+  migration from older locations.
+- `shell.css`: `--bg` token (`var(--surface)`) in the light, dark and `prefers-color-scheme: dark` blocks.
+
 ## [1.3.0] - 2026-11-28
 
 ### Added

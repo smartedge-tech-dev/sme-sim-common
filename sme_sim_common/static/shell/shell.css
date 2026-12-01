@@ -8,7 +8,7 @@
 /* ------------------------------------------------------------------ tokens (light) */
 :root {
   --ink: #142b3c; --muted: #627786; --line: #dbe6ed; --accent: #087def; --pale: #f2f7fa; --white: #fff;
-  --surface: #fff; --header-bg: #fffffff2; --header-line: #e9eff3;
+  --surface: #fff; --bg: var(--surface); --header-bg: #fffffff2; --header-line: #e9eff3;
   --accent-ink: #fff; --accent-weak: #e7f2fe;
   /* smart-edge brand blue for the vendor area (About vendor section, company logo); products override
      --accent / --accent-ink / --accent-weak but never --vendor-accent. */
@@ -25,7 +25,7 @@
    (tests/test_static.py compares them). */
 :root[data-theme="dark"] {
   --ink: #dce8f0; --muted: #8ba1b1; --line: #243b4d; --accent: #3d9bff; --pale: #132433;
-  --surface: #0d1b26; --header-bg: #0d1b26f2; --header-line: #1c3243;
+  --surface: #0d1b26; --bg: var(--surface); --header-bg: #0d1b26f2; --header-line: #1c3243;
   --accent-ink: #fff; --accent-weak: #11304f;
   --vendor-accent: #3d9bff;
   --ok: #2fb87a; --warn: #e3a440; --bad: #ff6b6b; --flash: #4a4220;
@@ -36,7 +36,7 @@
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --ink: #dce8f0; --muted: #8ba1b1; --line: #243b4d; --accent: #3d9bff; --pale: #132433;
-    --surface: #0d1b26; --header-bg: #0d1b26f2; --header-line: #1c3243;
+    --surface: #0d1b26; --bg: var(--surface); --header-bg: #0d1b26f2; --header-line: #1c3243;
     --accent-ink: #fff; --accent-weak: #11304f;
     --vendor-accent: #3d9bff;
     --ok: #2fb87a; --warn: #e3a440; --bad: #ff6b6b; --flash: #4a4220;
