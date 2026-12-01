@@ -42,6 +42,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   "Copy all". It reads `error_details` / `warning_details` and falls back to parsing the strings for older
   backends. It only opens when the product calls it; the shell has no import entry of its own and does not
   watch requests. Strings in en / ja / zh.
+- Undo for device deletes and imports (`undo` feature, on by default; `features={"undo": False}` turns it
+  off). `sme_sim_common.undo.UndoStore` keeps entries 120 s, at most 20, each token works once;
+  `POST /api/undo/{token}` answers `{"ok": true, "runtime_restored": bool}`, 404 for an unknown / used / expired
+  token, 409 when the entry no longer applies. `DELETE /api/devices/{name}` now answers `{"ok": true, "undo"}`
+  and its undo puts the device back at its old list position (409 when the key is taken again); optional
+  `device_capture_hook(engine, key)` / `device_restore_hook(engine, key, state)` carry run-time values across
+  the reload (`runtime_restored: true`). A successful `POST /api/config/import` adds `undo`: it restores the
+  unmasked configuration text from before the import (comments kept) and is 409 once `config_text` changed
+  (run / pause and the time scale do not count). Responses never carry device or configuration content.
+  `make_base_app(undo_store=...)` / `app.state.undo` let products register their own entries.
+- Shell: `Shell.undoBar(msg, onUndo, seconds)` (`#sh-undo-bar` in the toast stack, `features.undo`; `onUndo`
+  may be a token string, then the shell POSTs `/api/undo/{token}` and reports "Restored" or "Configuration
+  restored; runtime state was reset") and `Shell.undo(token)`. Strings in en / ja / zh. The shell never shows
+  the bar by itself.
 
 ## [1.3.0] - 2026-11-28
 

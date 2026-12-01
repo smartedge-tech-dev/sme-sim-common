@@ -71,7 +71,7 @@ def test_int_key_inferred_and_create_hook():
         r = c.put("/api/devices/7/config", content="device_id: 7\nname: renamed\n")
         assert r.json() == {"ok": True, "name": 7} and "renamed to" not in eng.events[-1]["message"]
         assert c.put("/api/devices/7/config", content="device_id: 1001\n").status_code == 409
-        assert c.delete("/api/devices/1002").json() == {"ok": True}
+        assert {**c.delete("/api/devices/1002").json(), "undo": 0} == {"ok": True, "undo": 0}
         assert [d.device_id for d in eng.config.devices] == [7, 1001]
 
 
@@ -171,7 +171,7 @@ def test_import_hooks_dispatch_and_warning_log():
         assert r.status_code == 400 and r.json()["errors"]
         data = c.get("/api/config/xlsx").content
         r = c.post("/api/config/import", files={"file": ("book.xlsx", io.BytesIO(data), "x")})
-        assert r.json() == {"ok": True, "warnings": []}
+        assert {**r.json(), "undo": 0} == {"ok": True, "warnings": [], "undo": 0}
         assert eng.events[-1]["message"] == "Excel workbook imported (book.xlsx)"
 
 
@@ -181,7 +181,7 @@ def test_import_hooks_without_xlsx():
     with TestClient(make_base_app(eng, import_hooks=hooks, manage_engine=False)) as c:
         assert c.get("/api/config/xlsx").status_code in (404, 405)
         ok = c.post("/api/config/import", files={"file": ("a.json", io.BytesIO(b"{}"), "application/json")})
-        assert ok.json() == {"ok": True, "warnings": []}
+        assert {**ok.json(), "undo": 0} == {"ok": True, "warnings": [], "undo": 0}
         r = c.post("/api/config/import", files={"file": ("a.txt", io.BytesIO(b"x"), "text/plain")})
         assert r.status_code == 400 and ".json" in r.json()["error"]
 

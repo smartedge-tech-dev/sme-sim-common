@@ -28,7 +28,7 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 VERSION_TOKEN = "__SME_SIM_COMMON_VERSION__"
 XLSX_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 #: Optional standard route groups of :func:`make_base_app`.
-FEATURES = ("xlsx", "templates", "devices", "simulation")
+FEATURES = ("xlsx", "templates", "devices", "simulation", "undo")
 #: Default cap on the request body of ``POST /api/config/import`` (all parts together), in bytes.
 MAX_IMPORT_BYTES = 10 * 1024 * 1024
 
@@ -195,7 +195,8 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                   devices_attr: str = "devices", device_key: str = "name", device_model: Optional[type] = None,
                   duplicate_hook=None, manage_engine: bool = True, key_type: Optional[type] = None,
                   create_hook=None, simulation_hook=None, import_hooks: Optional[dict] = None,
-                  max_import_bytes: int = MAX_IMPORT_BYTES):
+                  max_import_bytes: int = MAX_IMPORT_BYTES, device_capture_hook=None, device_restore_hook=None,
+                  undo_store=None):
     """FastAPI app with the standard routes; the product adds its protocol routes through ``product_routers``
     (FastAPI ``APIRouter`` objects, Starlette ``Router`` objects, or plain route objects; matched before the mounts).
     Their routes are flattened into ``app.routes`` (FastAPI ``APIRoute`` objects, dependency injection intact).
@@ -236,6 +237,17 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
       ``simulation_hook(engine, rest: dict) -> dict | None`` (sync or async) receives the other fields after
       ``running`` / ``time_scale`` were applied (``set_running`` is then skipped when neither is given); a dict
       result is merged into the response.
+    * ``undo`` (always available, see :mod:`sme_sim_common.undo`): ``POST /api/undo/{token}`` runs and drops a
+      stored entry: 200 ``{"ok": true, "runtime_restored": bool}``, 404 unknown / used / expired token, 409 the
+      entry no longer applies. ``DELETE /api/devices/{name}`` answers ``{"ok": true, "undo": token}``; the undo
+      puts the device back at its old list position (409 when its key is taken again). A successful import
+      answers ``undo`` too; its undo restores the configuration text from before the import (unmasked, comments
+      kept) and reloads it; it is 409 once ``engine.config_text`` changed after the import (run / pause and the
+      time scale do not count). A reload resets run-time state: ``device_capture_hook(engine, key) -> state``
+      (called before a device is deleted) and ``device_restore_hook(engine, key, state)`` (called after the undo
+      reload; sync or async) let the product put it back, then ``runtime_restored`` is true. Responses never carry
+      the device or configuration content. ``undo_store`` (an :class:`~sme_sim_common.undo.UndoStore`) lets the
+      product share the store and register its own entries; it is ``app.state.undo`` (``None`` when off).
 
     ``features`` maps a feature name to ``False`` to switch it off (default: on when its dependency is given).
     ``config_model`` defaults to ``type(engine.config)``, ``config_path`` to ``engine.config_path``.
@@ -256,6 +268,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
 
     from . import __version__ as common_version
     from .config import atomic_write_text, parse_text
+    from .undo import UndoConflict, UndoStore
     from .xlsx import RowError, RowMessage, XlsxUnavailable, error_details, pydantic_errors, to_yaml
 
     def hook_errors(e: BaseException, filename: str) -> list:
@@ -287,11 +300,13 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
     if unknown:
         raise ValueError(f"unknown feature(s) {sorted(unknown)}; known: {list(FEATURES)}")
     available = {"xlsx": xlsx is not None, "templates": templates is not None, "devices": item_model is not None,
-                 "simulation": hasattr(engine, "set_running")}
+                 "simulation": hasattr(engine, "set_running"), "undo": True}
     on = {k: bool((features or {}).get(k, available[k])) for k in FEATURES}
     for k in FEATURES:
         if on[k] and not available[k]:
             raise ValueError(f"feature {k!r} is enabled but its dependency is missing")
+
+    store = (undo_store if undo_store is not None else UndoStore()) if on["undo"] else None
 
     def yaml_response(text: str) -> PlainTextResponse:
         return PlainTextResponse(text, media_type="application/x-yaml")
@@ -457,6 +472,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             msgs = [str(m) for m in raw]
             if cfg is None:
                 raise bad(400, f"{len(msgs)} error(s) in {first.filename or 'the workbook'}", errors=raw)
+            before = engine.config_text  # unmasked original text (comments kept) for the undo
             try:
                 await engine.reload(cfg, text if text is not None else to_yaml(cfg))
             except Exception as e:
@@ -466,8 +482,24 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                 what += f", {len(msgs)} warning(s): " + "; ".join(msgs[:5]) + (" ..." if len(msgs) > 5 else "")
             engine.log_event("config", what)
             out = {"ok": True, "warnings": msgs}
-            if msgs:  # structured twin of ``warnings`` (left out when empty, the response stays {"ok", "warnings"})
+            if msgs:  # structured twin of ``warnings`` (left out when empty)
                 out["warning_details"] = error_details(raw)
+            if store is not None:
+                after = engine.config_text
+
+                async def undo_import() -> dict:
+                    # Q4: compare the text, not the config object (set_running edits config.simulation)
+                    if engine.config_text != after:
+                        raise UndoConflict("the configuration changed after the import")
+                    try:
+                        restored = parse_text(before, model_cls)
+                    except Exception as e:  # noqa: BLE001
+                        raise bad(400, f"the previous configuration cannot be parsed: {e}") from None
+                    await apply(restored, before)
+                    engine.log_event("config", "import undone")
+                    return {"runtime_restored": False}
+
+                out["undo"] = store.put(undo_import, what)
             return JSONResponse(out)
 
         routes.append(Route("/api/config/import", config_import, methods=["POST"]))
@@ -621,12 +653,35 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
 
         async def device_delete(request: Request):
             device = request.path_params["device"]
-            i, _ = device_or_404(device)
+            i, old = device_or_404(device)
             items = [dump_item(d) for d in device_items()]
+            gone, key = items[i], device_key_of(old)
+            state = None
+            if store is not None and device_capture_hook is not None:
+                state = await _call(device_capture_hook, engine, key)
             del items[i]
             await apply_devices(items)
             engine.log_event("config", f"device {device} deleted")
-            return JSONResponse({"ok": True})
+            out = {"ok": True}
+            if store is not None:
+                async def undo_delete() -> dict:
+                    if any(device_key_of(d) == key for d in device_items()):
+                        raise UndoConflict(f"device {key!r} already exists")
+                    now = [dump_item(d) for d in device_items()]
+                    now.insert(min(i, len(now)), gone)  # back at its old list position
+                    await apply_devices(now)
+                    engine.log_event("config", f"device {device} restored")
+                    if device_restore_hook is None:
+                        return {"runtime_restored": False}
+                    try:
+                        await _call(device_restore_hook, engine, key, state)
+                    except Exception as e:  # noqa: BLE001 - the config is back; only the run-time values are lost
+                        engine.log_event("info", f"device {device}: run-time values not restored ({e})")
+                        return {"runtime_restored": False}
+                    return {"runtime_restored": True}
+
+                out["undo"] = store.put(undo_delete, f"device {device} deleted")
+            return JSONResponse(out)
 
         async def device_config_get(request: Request):
             _, d = device_or_404(request.path_params["device"])
@@ -654,6 +709,24 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                    Route("/api/devices/{device}", device_delete, methods=["DELETE"]),
                    Route("/api/devices/{device}/config", device_config_get, methods=["GET"]),
                    Route("/api/devices/{device}/config", device_config_put, methods=["PUT"])]
+
+    # ---- undo (entries put by the delete / import routes above or by the product through app.state.undo)
+
+    if store is not None:
+        async def undo_route(request: Request):
+            entry = store.take(request.path_params["token"])
+            if entry is None:
+                raise bad(404, "unknown or expired undo token")
+            try:
+                res = await _call(entry[1])
+            except UndoConflict as e:
+                raise bad(409, f"cannot undo: {e}") from None
+            out = {"ok": True, "runtime_restored": False}
+            if isinstance(res, dict):
+                out.update(res)
+            return JSONResponse(out)
+
+        routes.append(Route("/api/undo/{token}", undo_route, methods=["POST"]))
 
     # ---- live updates: first a snapshot, then the engine's messages ("reload" -> a fresh snapshot)
 
@@ -726,6 +799,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
     app.state.engine = engine
     app.state.features = on
     app.add_middleware(SaveTracker, engine=engine)
+    app.state.undo = store
     mount_common(app)
     if static is not None:
         mount_product_static(app, static)

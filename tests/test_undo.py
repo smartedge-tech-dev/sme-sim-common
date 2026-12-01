@@ -1,0 +1,110 @@
+"""Undo of device deletes and imports (1.4 C): UndoStore, POST /api/undo/{token}, shell undo bar."""
+import re
+
+from starlette.testclient import TestClient
+
+from sme_sim_common.config import parse_text
+from sme_sim_common.undo import UndoStore
+from sme_sim_common.web import STATIC_DIR, make_base_app
+
+from _sim_fixture import Config, Engine
+
+TEXT = """# my comment survives
+simulation:
+  running: true
+devices:
+  - name: a
+    unit: 1
+  - name: b
+    unit: 2
+  - name: c
+    unit: 3
+"""
+NEW = "devices:\n  - name: z\n    unit: 9\n"
+SENSITIVE = re.compile(r"password|secret|key|token", re.I)
+
+
+def _client(**kw):
+    eng = Engine(parse_text(TEXT, Config), config_text=TEXT)
+    return eng, TestClient(make_base_app(eng, manage_engine=False, **kw))
+
+
+def _names(eng):
+    return [d.name for d in eng.config.devices]
+
+
+def test_store_ttl_max_and_single_use():
+    now = [0.0]
+    s = UndoStore(ttl=120, max_entries=20, clock=lambda: now[0])
+    toks = [s.put(lambda: None) for _ in range(25)]
+    assert len(s) == 20 and toks[0] not in s and toks[-1] in s
+    assert s.take(toks[-1]) is not None and s.take(toks[-1]) is None
+    now[0] = 121
+    assert s.take(toks[-2]) is None and len(s) == 0
+
+
+def test_delete_undo_restores_position_and_reports_runtime():
+    eng, c = _client()
+    r = c.delete("/api/devices/b")
+    body = r.json()
+    assert r.status_code == 200 and set(body) == {"ok", "undo"} and _names(eng) == ["a", "c"]
+    assert not any(SENSITIVE.search(k) for k in body)  # OCPP masks fields named like secrets
+    u = c.post(f"/api/undo/{body['undo']}")
+    assert u.json() == {"ok": True, "runtime_restored": False}
+    assert _names(eng) == ["a", "b", "c"]
+    assert c.post(f"/api/undo/{body['undo']}").status_code == 404  # single use
+    assert c.post("/api/undo/nope").status_code == 404
+
+
+def test_delete_undo_runtime_hooks_and_conflict():
+    seen = []
+    eng, c = _client(device_capture_hook=lambda e, k: {"k": k, "v": 42},
+                     device_restore_hook=lambda e, k, st: seen.append((k, st)))
+    tok = c.delete("/api/devices/a").json()["undo"]
+    assert c.post(f"/api/undo/{tok}").json() == {"ok": True, "runtime_restored": True}
+    assert seen == [("a", {"k": "a", "v": 42})] and _names(eng) == ["a", "b", "c"]
+
+    tok = c.delete("/api/devices/c").json()["undo"]
+    assert c.post("/api/devices", json={"name": "c", "unit": 7}).status_code == 200
+    r = c.post(f"/api/undo/{tok}")
+    assert r.status_code == 409 and set(r.json()) >= {"detail"}
+
+
+def test_import_undo_restores_original_text_and_q4():
+    eng, c = _client(import_hooks={".yaml": lambda e, files: (parse_text(NEW, Config), [], NEW)})
+    r = c.post("/api/config/import", files={"file": ("n.yaml", NEW.encode())})
+    body = r.json()
+    assert body["ok"] and _names(eng) == ["z"] and not any(SENSITIVE.search(k) for k in body)
+    c.post("/api/simulation", json={"running": False, "time_scale": 4})  # run / pause does not invalidate
+    u = c.post(f"/api/undo/{body['undo']}")
+    assert u.json() == {"ok": True, "runtime_restored": False}
+    assert eng.config_text == TEXT and _names(eng) == ["a", "b", "c"]  # comment kept
+
+    tok = c.post("/api/config/import", files={"file": ("n.yaml", NEW.encode())}).json()["undo"]
+    assert c.put("/api/config", content="devices:\n  - name: q\n").status_code == 200
+    assert c.post(f"/api/undo/{tok}").status_code == 409
+
+
+def test_undo_feature_off():
+    eng, c = _client(features={"undo": False})
+    assert c.delete("/api/devices/a").json() == {"ok": True}
+    assert c.post("/api/undo/x").status_code in (404, 405)
+    assert c.app.state.undo is None
+
+
+def test_product_entries_share_the_store():
+    store = UndoStore()
+    _, c = _client(undo_store=store)
+    tok = store.put(lambda: {"extra": 1})
+    assert c.post(f"/api/undo/{tok}").json() == {"ok": True, "runtime_restored": False, "extra": 1}
+
+
+def test_shell_undo_bar_contract():
+    js = (STATIC_DIR / "shell" / "shell.js").read_text(encoding="utf-8")
+    css = (STATIC_DIR / "shell" / "shell.css").read_text(encoding="utf-8")
+    assert "undoBar, undo," in js and 'id: "sh-undo-bar"' in js and 'feature("undo")' in js
+    assert js.count('"shell.undo.runtime_reset"') == 4  # en / ja / zh + use
+    assert "已恢复配置，运行状态已重置" in js
+    defined = set(re.findall(r"(--[\w-]+)\s*:", css))
+    block = css[css.index(".sh-undo {"):css.index(".sh-undo-btn:disabled")]
+    assert set(re.findall(r"var\((--[\w-]+)\)", block)) <= defined
