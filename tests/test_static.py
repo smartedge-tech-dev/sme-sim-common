@@ -63,3 +63,25 @@ def test_version_and_provenance():
         assert "sme-bac-sim v0.4.0" in head and "d8382883" in head, rel
     assert "version: COMMON_VERSION" in SHELL_JS
     assert 'cfg.copyright || "shell.footer.copyright"' in SHELL_JS
+
+
+def _shell_lang_block(lang):
+    return re.search(rf"I18N\.{lang} = Object\.assign\(\{{(.*?)\}}, I18N\.{lang}", SHELL_JS, re.S).group(1)
+
+
+def test_shell_dirty_strings_in_every_language():
+    keys = {lang: set(re.findall(r'"(shell\.dirty[\w.]*)":', _shell_lang_block(lang))) for lang in ("en", "ja", "zh")}
+    used = set(re.findall(r'"(shell\.dirty[\w.]*)"(?!:)', SHELL_JS))
+    assert used and keys["en"] == keys["ja"] == keys["zh"] == used
+
+
+def test_shell_features_and_dirty_contract():
+    for name in ("dirty", "undo", "importResult", "logFilter", "behaviorEditor"):
+        assert f"{name}: true" in SHELL_JS
+    assert "feature, onMessage, refreshDirty," in SHELL_JS
+    assert 'id: "sh-dirty"' in SHELL_JS
+    assert "new WebSocket" not in SHELL_JS  # the shell never opens a second /ws
+    assert "global.fetch =" not in SHELL_JS and "window.fetch =" not in SHELL_JS
+    css = (STATIC_DIR / "shell" / "shell.css").read_text(encoding="utf-8")
+    defined = set(re.findall(r"(--[\w-]+)\s*:", css))
+    assert set(re.findall(r"var\((--[\w-]+)\)", css)) <= defined

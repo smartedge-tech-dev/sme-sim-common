@@ -137,6 +137,14 @@ input[type=checkbox] { accent-color: var(--accent); }
 /* status area (always visible) */
 .sh-status { display: flex; align-items: center; gap: 14px; margin-left: auto; flex: none; min-width: 0; font-size: 12px; color: var(--muted); }
 
+/* unsaved-changes marker (Shell features.dirty): follows the status area, never resizes the header */
+.sh-header .sh-dirty { display: inline-flex; align-items: center; gap: 5px; flex: none; margin-left: 10px; padding: 2px 8px;
+  cursor: pointer; background: none; border: 1px solid currentColor; border-radius: 0; color: var(--warn);
+  font: 600 10px var(--font); letter-spacing: .08em; text-transform: uppercase; white-space: nowrap; }
+.sh-header .sh-dirty::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.sh-header .sh-dirty[hidden] { display: none; }
+.sh-header .sh-dirty:disabled { cursor: progress; opacity: .6; }
+
 /* hamburger: two 1px accent lines */
 .sh-burger { display: none; position: relative; width: 36px; height: 36px; flex: none; background: none; border: 0; cursor: pointer; }
 .sh-burger span { position: absolute; left: 8px; right: 8px; height: 1px; background: var(--accent); transition: transform .2s ease; }
