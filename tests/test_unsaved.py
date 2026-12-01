@@ -66,6 +66,7 @@ def test_mark_saved_dirty_config_changed(eng):
 
 
 def test_save_config(eng, tmp_path):
+    eng.config.devices[0].name = "renamed"
     eng.config_changed()
     assert eng.dirty
     eng.save_config()
@@ -155,6 +156,21 @@ def test_redump_formatting_only_is_not_dirty(tmp_path):
     assert e.config_text == dumped and e.config_text != e.saved_text and not e.dirty
     asyncio.run(e.reload(parse_text(YAML, Config)))
     assert not e.dirty
+
+
+def test_redump_with_defaults_is_not_dirty(eng):
+    eng.config_changed()  # the minimal YAML re-dumped: comments gone, defaults (running, params ...) spelled out
+    assert "time_scale" in eng.config_text and eng.config_text != eng.saved_text and not eng.dirty
+    asyncio.run(eng.reload(parse_text(YAML, Config)))
+    assert not eng.dirty
+
+
+def test_invalid_for_model_falls_back_to_yaml_data(eng):
+    eng.saved_text = "devices: [{unit: 1}]"
+    eng.config_text = "devices: [ {unit: 1} ]"
+    assert not eng.dirty  # model validation fails, the raw YAML data is equal
+    eng.config_text = "devices: [{unit: 2}]"
+    assert eng.dirty
 
 
 def test_unparsable_text_falls_back_to_text_comparison(eng):

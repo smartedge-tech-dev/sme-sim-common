@@ -83,7 +83,7 @@ class BaseEngine(abc.ABC):
       ``stats_interval`` seconds while someone is subscribed (``None`` = no stats).
     * ``snapshot() -> dict`` (required): the full state for ``GET /api/state`` and ``/ws``.
     * ``is_dirty() -> bool``: whether the running config differs from the saved file (default: compares
-      ``config_text`` with ``saved_text`` as parsed YAML data; ``saved_text is None`` = never saved / no file = dirty). Override
+      ``config_text`` with ``saved_text`` as parsed, model-normalised data; ``saved_text is None`` = never saved / no file = dirty). Override
       to compare parsed models instead (e.g. masked secrets).
 
     Unsaved-changes tracking: ``saved_text`` is the config text last known to be on disk (the loaded
@@ -169,27 +169,39 @@ class BaseEngine(abc.ABC):
         return None
 
     def is_dirty(self) -> bool:
-        """Default dirty test: nothing saved (``saved_text is None``), or ``config_text`` and ``saved_text`` parse
-        to different YAML data. Comparing parsed data, not text, keeps a re-dump (masking, ``to_yaml`` of a
-        device edit) that only changes formatting from looking dirty; texts that do not parse are compared as
-        text. Comment-only edits are flagged by the caller with :meth:`mark_dirty` (``PUT /api/config`` does)."""
+        """Default dirty test: nothing saved (``saved_text is None``), or ``config_text`` and ``saved_text``
+        describe different configurations. Both texts are parsed and, when the config is a pydantic model,
+        normalised through ``type(config).model_validate(...).model_dump()``, so a re-dump that only changes
+        formatting or spells out defaults (masking, ``to_yaml`` of a device edit) is not dirty. Falls back to the
+        raw YAML data when validation fails, and to text comparison when the YAML does not parse. Comment-only
+        edits are flagged by the caller with :meth:`mark_dirty` (``PUT /api/config`` does)."""
         if self.saved_text is None:
             return True
         if self.config_text == self.saved_text:
             return False
-        a, b = self._parsed(self.config_text), self._parsed(self.saved_text)
+        a, b = self._normalized(self.config_text), self._normalized(self.saved_text)
         if a is _UNPARSABLE or b is _UNPARSABLE:
             return True
         return a != b
 
-    def _parsed(self, text: str) -> Any:
-        """``yaml.safe_load(text)`` cached by text (the dirty test runs on every snapshot)."""
-        cache = self.__dict__.setdefault("_parse_cache", {})
+    def _normalized(self, text: str) -> Any:
+        """Comparable form of ``text`` (see :meth:`is_dirty`), cached by text: the dirty test runs on every
+        snapshot."""
+        cache = self.__dict__.setdefault("_norm_cache", {})
         if text not in cache:
             try:
-                cache[text] = yaml.safe_load(text)
+                data = yaml.safe_load(text)
             except yaml.YAMLError:
                 cache[text] = _UNPARSABLE
+            else:
+                validate = getattr(type(self.config), "model_validate", None)
+                norm: Any = ("data", data)
+                if validate is not None:
+                    try:
+                        norm = ("model", validate(data).model_dump())
+                    except Exception:  # invalid for the model: compare the raw YAML data
+                        pass
+                cache[text] = norm
             while len(cache) > 4:
                 cache.pop(next(iter(cache)))
         return cache[text]
