@@ -64,6 +64,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   starting with one of `xlsx.FORMULA_PREFIXES` with `'`. Strings in en / ja / zh.
 - `GET /api/state` and the first `/ws` snapshot add `events` from `engine.event_history()` when the engine's
   `snapshot()` has none (e.g. engines overriding `snapshot()`); events a snapshot already has are kept as is.
+- Behavior parameter schema: `sme_sim_common.behaviors.BEHAVIOR_SCHEMA` (`[{type, params: [{name, kind, default,
+  required, min, max, choices, path}]}]`, kinds `number` / `expr` / `text` / `bool` / `choice`; read off every
+  `BEHAVIORS` class) and `validate_behavior(spec, schema=None)` (type, required, kind, min / max, choices; expression
+  strings compiled; unknown keys kept; `ValueError` with `.errors`).
+- `GET /api/behaviors` answers `{"types": schema, "editable": bool}`. `make_base_app(behavior_schema=,
+  behavior_apply_hook=, behavior_validate_hook=, behavior_targets_hook=)`: with an apply hook,
+  `PUT /api/devices/{device}/points/{point}/behavior` (`{"behavior": spec | null}` or `{"yaml": text}`) validates
+  against the schema, then the product's validate hook, then calls `behavior_apply_hook(engine, key, point, spec)`;
+  `editable` is true only then. `behavior_targets_hook(engine, key)` limits the points (others 404) and adds
+  `GET /api/devices/{device}/behavior-targets`. A product route with the same method and path wins (sme-bacnet-sim
+  0.6.0 keeps its own `GET /api/behaviors` and `PUT .../objects/{key}/behavior`).
+- Shell: `Shell.behaviorEditor({device, point, spec, title, yaml, onApplied})` (`features.behaviorEditor`,
+  `#sh-behavior`): form built from the schema + "Advanced: YAML" mode (opens in YAML when the spec has keys the
+  schema lacks); PUTs the route above. It only opens when the backend says `editable: true`;
+  `Shell.behaviorsEditable()` tells the product whether to show its entry, `Shell.behaviorYaml(spec)` renders a
+  spec. The shell adds no entry of its own. Strings in en / ja / zh.
 
 ## [1.3.0] - 2026-11-28
 

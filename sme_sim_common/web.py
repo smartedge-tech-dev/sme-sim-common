@@ -196,7 +196,8 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                   duplicate_hook=None, manage_engine: bool = True, key_type: Optional[type] = None,
                   create_hook=None, simulation_hook=None, import_hooks: Optional[dict] = None,
                   max_import_bytes: int = MAX_IMPORT_BYTES, device_capture_hook=None, device_restore_hook=None,
-                  undo_store=None):
+                  undo_store=None, behavior_schema: Optional[list] = None, behavior_targets_hook=None,
+                  behavior_apply_hook=None, behavior_validate_hook=None):
     """FastAPI app with the standard routes; the product adds its protocol routes through ``product_routers``
     (FastAPI ``APIRouter`` objects, Starlette ``Router`` objects, or plain route objects; matched before the mounts).
     Their routes are flattened into ``app.routes`` (FastAPI ``APIRoute`` objects, dependency injection intact).
@@ -251,6 +252,21 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
       When a ``product_routers`` route is already ``POST /api/undo/{token}`` the product owns undo: common's undo
       is off as with ``features={"undo": False}`` (no route, no ``undo`` field in DELETE / import answers,
       ``app.state.undo`` is ``None``, ``app.state.features["undo"]`` is false).
+    * behaviors (always): ``GET /api/behaviors`` answers ``{"types": schema, "editable": bool}``; ``schema`` is
+      ``behavior_schema`` (default :data:`sme_sim_common.behaviors.BEHAVIOR_SCHEMA`: ``[{type, params: [{name,
+      kind, default, required, min, max, choices, path}]}]``), ``editable`` is true when the product gave
+      ``behavior_apply_hook`` (the shell behavior editor only works then). With ``behavior_apply_hook``:
+      ``PUT /api/devices/{device}/points/{point}/behavior`` with ``{"behavior": spec | null}`` or ``{"yaml": text}``
+      (null / ``{}`` / type ``none`` = remove the behavior). The spec is checked by
+      :func:`~sme_sim_common.behaviors.validate_behavior` against the schema, then by
+      ``behavior_validate_hook(engine, key, point, spec) -> spec | None`` (optional; raise ``ValueError`` to
+      reject, return a replacement spec or ``None`` to keep it), then ``behavior_apply_hook(engine, key, point,
+      spec) -> dict | None`` writes it (product's lock, config, log; ``KeyError`` = 404, other errors = 400) and
+      a dict result is merged into ``{"ok": true, "behavior": spec}``. ``key`` is the device key (typed as for
+      the device routes, 404 when unknown). ``behavior_targets_hook(engine, key) -> [point, ...]`` (optional)
+      names the points that take a behavior: other points are 404 and ``GET /api/devices/{device}/behavior-targets``
+      answers ``{"points": [...]}``. A ``product_routers`` route with the same method and path as one of these
+      (sme-bacnet-sim 0.6.0 has its own ``GET /api/behaviors``) wins: common's is then not registered.
 
     ``features`` maps a feature name to ``False`` to switch it off (default: on when its dependency is given).
     ``config_model`` defaults to ``type(engine.config)``, ``config_path`` to ``engine.config_path``.
@@ -318,6 +334,10 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
     if product_undo:
         on["undo"] = False
     store = (undo_store if undo_store is not None else UndoStore()) if on["undo"] else None
+
+    def product_has(method: str, path: str) -> bool:
+        return any(getattr(rt, "path", None) == path and method in (getattr(rt, "methods", None) or ())
+                   for rt in product_routes)
 
     def yaml_response(text: str) -> PlainTextResponse:
         return PlainTextResponse(text, media_type="application/x-yaml")
@@ -748,6 +768,71 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             return JSONResponse(out)
 
         routes.append(Route("/api/undo/{token}", undo_route, methods=["POST"]))
+
+    # ---- behaviors: parameter schema for every product, editing only with the product's apply hook
+
+    from .behaviors import BEHAVIOR_SCHEMA, validate_behavior
+
+    beh_schema = list(behavior_schema if behavior_schema is not None else BEHAVIOR_SCHEMA)
+    beh_editable = behavior_apply_hook is not None
+
+    if not product_has("GET", "/api/behaviors"):
+        async def behaviors_get(request: Request):
+            return JSONResponse({"types": beh_schema, "editable": beh_editable})
+
+        routes.append(Route("/api/behaviors", behaviors_get, methods=["GET"]))
+
+    async def behavior_targets(key) -> Optional[list]:
+        if behavior_targets_hook is None:
+            return None
+        return [str(x) for x in (await _call(behavior_targets_hook, engine, key) or ())]
+
+    if behavior_targets_hook is not None and not product_has("GET", "/api/devices/{device}/behavior-targets"):
+        async def behavior_targets_get(request: Request):
+            _, d = device_or_404(request.path_params["device"])
+            return JSONResponse({"points": await behavior_targets(device_key_of(d))})
+
+        routes.append(Route("/api/devices/{device}/behavior-targets", behavior_targets_get, methods=["GET"]))
+
+    if beh_editable and not product_has("PUT", "/api/devices/{device}/points/{point}/behavior"):
+        async def behavior_put(request: Request):
+            _, d = device_or_404(request.path_params["device"])
+            key, point = device_key_of(d), request.path_params["point"]
+            targets = await behavior_targets(key)
+            if targets is not None and point not in targets:
+                raise bad(404, f"device {key!r}: no point {point!r} that takes a behavior")
+            body = await json_object(request)
+            if "yaml" in body:
+                text = body["yaml"]
+                if not isinstance(text, str):
+                    raise bad(400, "'yaml' must be a string")
+                try:
+                    spec = yaml.safe_load(text) if text.strip() else None
+                except yaml.YAMLError as e:
+                    raise bad(400, f"YAML: {e}") from None
+            elif "behavior" in body:
+                spec = body["behavior"]
+            else:
+                raise bad(400, "expected {\"behavior\": {...} | null} or {\"yaml\": \"...\"}")
+            try:
+                spec = validate_behavior(spec, beh_schema)
+                if behavior_validate_hook is not None:
+                    res = await _call(behavior_validate_hook, engine, key, point, spec)
+                    if res is not None:
+                        spec = res
+                out = await _call(behavior_apply_hook, engine, key, point, spec)
+            except HTTPException:
+                raise
+            except KeyError as e:
+                raise bad(404, str(e.args[0]) if e.args else f"unknown point {point!r}") from None
+            except Exception as e:  # schema / validate hook / behavior compile errors
+                raise bad(400, e) from None
+            resp = {"ok": True, "behavior": spec}
+            if isinstance(out, dict):
+                resp.update(out)
+            return JSONResponse(resp)
+
+        routes.append(Route("/api/devices/{device}/points/{point}/behavior", behavior_put, methods=["PUT"]))
 
     # ---- live updates: first a snapshot, then the engine's messages ("reload" -> a fresh snapshot)
 

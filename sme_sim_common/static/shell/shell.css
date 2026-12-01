@@ -199,6 +199,21 @@ body.sh-tool .sh-by { overflow: hidden; text-overflow: ellipsis; white-space: no
 /* The vendor area keeps the brand color regardless of the product accent. */
 .sh-about-vendor a:hover, .sh-foot-vendor a:hover { color: var(--vendor-accent); }
 .sh-about-btns { display: flex; justify-content: flex-end; }
+/* behavior editor (Shell.behaviorEditor) */
+.sh-beh { width: 520px; }
+.sh-beh-body { display: flex; flex-direction: column; gap: 10px; padding: 20px 24px; max-height: calc(100dvh - 34px); overflow: auto; }
+.sh-beh-title { margin: 0; font-size: 15px; }
+.sh-beh-fields { display: flex; flex-direction: column; gap: 8px; }
+.sh-beh-row { display: grid; grid-template-columns: 140px 1fr; align-items: center; gap: 10px; font-size: 13px; }
+.sh-beh-row > span { color: var(--muted); font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+.sh-beh-check > input { justify-self: start; }
+.sh-beh-row[hidden], .sh-beh-fields[hidden], .sh-beh-yamlbox[hidden] { display: none; }
+.sh-beh-yaml { width: 100%; font-family: var(--mono); font-size: 12px; resize: vertical; }
+.sh-beh-hint { margin: 0 0 6px; color: var(--muted); font-size: 12px; }
+.sh-beh-err { margin: 0; color: var(--bad); font-size: 12px; white-space: pre-wrap; }
+.sh-beh-err:empty { display: none; }
+.sh-beh-btns { display: flex; justify-content: flex-end; gap: 8px; }
+@media (max-width: 560px) { .sh-beh-row { grid-template-columns: 1fr; gap: 4px; } }
 /* import result dialog (Shell.importResult) */
 .sh-import { width: 760px; }
 .sh-import-body { display: flex; flex-direction: column; gap: 10px; padding: 20px 24px; max-height: calc(100dvh - 34px); }
