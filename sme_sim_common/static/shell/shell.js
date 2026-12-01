@@ -45,6 +45,14 @@
  *                                       (the shell never watches requests), the importResult feature is on and
  *                                       there is something to list. Returns a Promise of whether it was shown,
  *                                       resolved when the dialog closes.
+ *   Shell.undoBar(msg, onUndo, seconds) undo bar in the toast stack (#sh-undo-bar, one at a time; default 10 s):
+ *                                       `msg` is the product's text, the button runs `onUndo()` (may return a
+ *                                       Promise) or, when `onUndo` is a token string (the `undo` field of a
+ *                                       DELETE / import response), POSTs /api/undo/{token} and toasts "Restored"
+ *                                       or, when `runtime_restored` is false, "Configuration restored; runtime
+ *                                       state was reset". Returns the bar element, or null when the undo feature
+ *                                       is off. The shell never shows it by itself.
+ *   Shell.undo(token)                   POST /api/undo/{token}; Promise of the JSON body (rejects on HTTP errors)
  *   Shell.onMessage(msg)                optional: hand every /ws message to the shell (the shell opens no WS);
  *                                       it reads `dirty` / `has_file` from the snapshot and {type: "dirty"} pushes
  *   Shell.refreshDirty()                re-read the unsaved state with one GET /api/state (call after a
@@ -98,6 +106,10 @@
     "shell.import.message": "Message",
     "shell.import.copy": "Copy all",
     "shell.import.copied": "Copied to the clipboard",
+    "shell.undo.button": "Undo",
+    "shell.undo.done": "Restored",
+    "shell.undo.runtime_reset": "Configuration restored; runtime state was reset",
+    "shell.undo.failed": "Undo failed: {error}",
     "shell.import.copy_failed": "Could not copy to the clipboard",
   }, I18N.en || {});
   I18N.ja = Object.assign({
@@ -140,6 +152,10 @@
     "shell.import.message": "メッセージ",
     "shell.import.copy": "すべてコピー",
     "shell.import.copied": "クリップボードにコピーしました",
+    "shell.undo.button": "元に戻す",
+    "shell.undo.done": "元に戻しました",
+    "shell.undo.runtime_reset": "設定を元に戻しました。実行状態はリセットされています",
+    "shell.undo.failed": "元に戻せませんでした: {error}",
     "shell.import.copy_failed": "クリップボードにコピーできませんでした",
   }, I18N.ja || {});
   I18N.zh = Object.assign({
@@ -182,6 +198,10 @@
     "shell.import.message": "消息",
     "shell.import.copy": "全部复制",
     "shell.import.copied": "已复制到剪贴板",
+    "shell.undo.button": "撤销",
+    "shell.undo.done": "已恢复",
+    "shell.undo.runtime_reset": "已恢复配置，运行状态已重置",
+    "shell.undo.failed": "撤销失败：{error}",
     "shell.import.copy_failed": "无法复制到剪贴板",
   }, I18N.zh || {});
 
@@ -609,6 +629,36 @@
     setTimeout(kill, kind === "error" ? 7000 : 4000);
     return el;
   }
+  // Undo bar: products call it after their own delete / import request (the shell never wraps fetch).
+  function undo(token) {
+    return global.fetch(`/api/undo/${encodeURIComponent(token)}`, { method: "POST" }).then((r) => r.json()
+      .catch(() => ({})).then((body) => {
+        if (!r.ok) throw new Error((body && body.detail) || `HTTP ${r.status}`);
+        return body;
+      }));
+  }
+  function undoBar(msg, onUndo, seconds) {
+    if (!feature("undo")) return null;
+    if (!toastBox) { toastBox = h("div", { class: "sh-toasts", "aria-live": "polite" }); doc.body.append(toastBox); }
+    const old = doc.getElementById("sh-undo-bar");
+    if (old) old.remove();
+    const btn = h("button", { type: "button", class: "sh-undo-btn" }, t("shell.undo.button"));
+    const el = h("div", { id: "sh-undo-bar", class: "sh-toast sh-undo", role: "status" },
+      h("span", { class: "sh-undo-msg" }, String(msg)), btn);
+    const timer = setTimeout(() => el.remove(), Math.max(1, Number(seconds) || 10) * 1000);
+    btn.addEventListener("click", () => {
+      clearTimeout(timer);
+      btn.disabled = true;
+      const run = typeof onUndo === "string"
+        ? undo(onUndo).then((body) => toast(t(body && body.runtime_restored === false
+          ? "shell.undo.runtime_reset" : "shell.undo.done"), "ok"))
+        : Promise.resolve(onUndo && onUndo());
+      run.catch((e) => toast(t("shell.undo.failed", { error: (e && e.message) || String(e) }), "error"))
+        .finally(() => el.remove());
+    });
+    toastBox.append(el);
+    return el;
+  }
   function setStatus(html) {
     const el = header && header.querySelector(".sh-status");
     if (el) el.innerHTML = html;
@@ -744,7 +794,7 @@
     version: COMMON_VERSION, vendors: {},
     themeItem, langItem, setLang, helpMenu, openAbout, setTheme, getTheme: () => theme, effectiveTheme,
     closeMenus: () => closeMenus(null, true),
-    feature, onMessage, refreshDirty, importResult,
+    feature, onMessage, refreshDirty, importResult, undoBar, undo,
     get dirty() { return dirtyState.known ? dirtyState.dirty : null; },
     get lang() { return lang; },
   };

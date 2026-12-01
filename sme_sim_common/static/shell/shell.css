@@ -225,6 +225,14 @@ body.sh-tool .sh-by { overflow: hidden; text-overflow: ellipsis; white-space: no
 }
 .sh-toast-ok { border-left-color: var(--ok); }
 .sh-toast-error { border-left-color: var(--bad); }
+.sh-undo { display: flex; align-items: center; gap: 12px; cursor: default; border-left-color: var(--warn); }
+.sh-undo-msg { flex: 1; }
+.sh-undo-btn {
+  padding: 4px 10px; font: inherit; font-weight: bold; color: var(--accent); background: transparent;
+  border: 1px solid var(--accent); cursor: pointer;
+}
+.sh-undo-btn:hover { background: var(--accent-weak); }
+.sh-undo-btn:disabled { opacity: .5; cursor: default; }
 
 /* ------------------------------------------------------------------ narrow screens */
 @media (max-width: 1000px) {

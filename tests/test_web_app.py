@@ -111,7 +111,7 @@ def test_device_crud(env):
     assert r.json() == {"ok": True, "name": "d2b"}
     assert c.put("/api/devices/d2b/config", content="name: pcs1\n").status_code == 409
     assert c.put("/api/devices/d2b/config", content="name: [").status_code == 400
-    assert c.delete("/api/devices/pcs1_copy").json() == {"ok": True}
+    assert {**c.delete("/api/devices/pcs1_copy").json(), "undo": 0} == {"ok": True, "undo": 0}
     assert c.delete("/api/devices/pcs1_copy").status_code == 404
     assert [d.name for d in engine.config.devices] == ["pcs1", "d2b"]
     assert "d2b" in engine.config_text
@@ -145,7 +145,7 @@ def test_xlsx_routes(env):
     assert c.get("/api/config/xlsx-template").status_code == 200
     data = r.content
     r2 = c.post("/api/config/import", files={"file": ("book.xlsx", io.BytesIO(data), "application/octet-stream")})
-    assert r2.json() == {"ok": True, "warnings": []} and engine.state == {"pcs1": {"p": 1.5}}
+    assert {**r2.json(), "undo": 0} == {"ok": True, "warnings": [], "undo": 0} and engine.state == {"pcs1": {"p": 1.5}}
     r3 = c.post("/api/config/import", files={"file": ("x.xlsx", io.BytesIO(b"junk"), "application/octet-stream")})
     assert r3.status_code == 400 and r3.json()["detail"]["errors"] and "1 error(s)" in r3.json()["error"]
     assert c.post("/api/config/import", data={"x": "1"}).status_code == 400
