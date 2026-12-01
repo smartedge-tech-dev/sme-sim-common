@@ -108,3 +108,18 @@ def test_shell_undo_bar_contract():
     defined = set(re.findall(r"(--[\w-]+)\s*:", css))
     block = css[css.index(".sh-undo {"):css.index(".sh-undo-btn:disabled")]
     assert set(re.findall(r"var\((--[\w-]+)\)", block)) <= defined
+
+
+def test_product_owned_undo_route_wins():
+    from fastapi import APIRouter
+
+    r = APIRouter()
+
+    @r.post("/api/undo/{token}")
+    async def product_undo(token: str):
+        return {"product": token}
+
+    eng, c = _client(product_routers=[r])
+    assert c.post("/api/undo/abc").json() == {"product": "abc"}
+    assert c.delete("/api/devices/a").json() == {"ok": True}
+    assert c.app.state.undo is None and c.app.state.features["undo"] is False

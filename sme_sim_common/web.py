@@ -248,6 +248,9 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
       reload; sync or async) let the product put it back, then ``runtime_restored`` is true. Responses never carry
       the device or configuration content. ``undo_store`` (an :class:`~sme_sim_common.undo.UndoStore`) lets the
       product share the store and register its own entries; it is ``app.state.undo`` (``None`` when off).
+      When a ``product_routers`` route is already ``POST /api/undo/{token}`` the product owns undo: common's undo
+      is off as with ``features={"undo": False}`` (no route, no ``undo`` field in DELETE / import answers,
+      ``app.state.undo`` is ``None``, ``app.state.features["undo"]`` is false).
 
     ``features`` maps a feature name to ``False`` to switch it off (default: on when its dependency is given).
     ``config_model`` defaults to ``type(engine.config)``, ``config_path`` to ``engine.config_path``.
@@ -306,6 +309,14 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
         if on[k] and not available[k]:
             raise ValueError(f"feature {k!r} is enabled but its dependency is missing")
 
+    product_routers = list(product_routers or ())
+    product_routes = [rt for r in product_routers for rt in (getattr(r, "routes", None) or [r])]
+    # A product that registers its own POST /api/undo/{token} (sme-bacnet-sim 0.6.0) keeps its undo: common's is
+    # then switched off exactly like features={"undo": False} (no route, no ``undo`` field, app.state.undo None).
+    product_undo = any(getattr(rt, "path", None) == "/api/undo/{token}" and "POST" in (getattr(rt, "methods", None) or ())
+                       for rt in product_routes)
+    if product_undo:
+        on["undo"] = False
     store = (undo_store if undo_store is not None else UndoStore()) if on["undo"] else None
 
     def yaml_response(text: str) -> PlainTextResponse:
@@ -781,8 +792,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
 
     # APIRouter / Router routes are flattened into app.routes (no include_router wrapper): FastAPI APIRoute
     # objects keep their prefix, dependencies and validation.
-    for r in product_routers:
-        routes.extend(getattr(r, "routes", None) or [r])
+    routes.extend(product_routes)
 
     @asynccontextmanager
     async def lifespan(_app):
