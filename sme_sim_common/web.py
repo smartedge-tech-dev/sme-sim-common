@@ -48,12 +48,16 @@ def mount_product_static(app, static_dir: Union[str, Path], path: str = "/static
     return True
 
 
-def bad(status: int, msg: Union[str, BaseException], *, errors: Optional[List[str]] = None) -> HTTPException:
+def bad(status: int, msg: Union[str, BaseException], *, errors: Optional[List[Any]] = None) -> HTTPException:
     """Build an ``HTTPException`` (``raise bad(400, e)``). A pydantic ``ValidationError`` becomes a compact
     ``"loc: message; ..."`` text without the ``Value error, `` prefix; other exceptions use ``str(e)``.
-    With ``errors`` the detail is ``{"message": ..., "errors": [...]}`` (Excel import row errors)."""
+    With ``errors`` the detail is ``{"message": ..., "errors": [str, ...], "error_details": [{sheet, row?,
+    column?, message, path?, line?}, ...]}`` (import row errors; see :func:`sme_sim_common.xlsx.error_details`)."""
     if errors is not None:
-        return HTTPException(status_code=status, detail={"message": str(msg), "errors": list(errors)})
+        from .xlsx import error_details
+
+        return HTTPException(status_code=status, detail={"message": str(msg), "errors": [str(m) for m in errors],
+                                                         "error_details": error_details(errors)})
     if isinstance(msg, ValidationError):
         parts = []
         for err in msg.errors():
@@ -68,7 +72,9 @@ def bad(status: int, msg: Union[str, BaseException], *, errors: Optional[List[st
 def error_response(request, exc: HTTPException):
     """JSON body for an ``HTTPException``: ``{"detail": ..., "error": message}``. ``detail`` keeps the FastAPI
     shape the existing UIs read; ``error`` is the design §7.2 field. When the detail carries ``errors``
-    (``bad(..., errors=[...])``) they are also put at the top level (``{"errors": [...]}``)."""
+    (``bad(..., errors=[...])``) they and ``error_details`` are also put at the top level (``{"errors": [...],
+    "error_details": [...]}``). An exception carrying ``import_errors`` (a failing import hook) keeps its string
+    ``detail`` and gets the same two top-level fields."""
     from starlette.responses import JSONResponse, Response
 
     if exc.status_code in (204, 304):
@@ -78,6 +84,14 @@ def error_response(request, exc: HTTPException):
     body = {"detail": detail, "error": msg}
     if isinstance(detail, dict) and "errors" in detail:
         body["errors"] = detail["errors"]
+        if "error_details" in detail:
+            body["error_details"] = detail["error_details"]
+    extra = getattr(exc, "import_errors", None)
+    if extra is not None and "errors" not in body:
+        from .xlsx import error_details
+
+        body["errors"] = [str(m) for m in extra]
+        body["error_details"] = error_details(extra)
     return JSONResponse(body, status_code=exc.status_code, headers=exc.headers)
 
 
@@ -196,7 +210,10 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
       ``POST /api/config/import`` (multipart field ``file``). ``import_hooks`` maps file extensions
       (``".csv"``, ``".yaml"`` ...) to ``hook(engine, files: dict[filename, bytes]) -> (config | None, messages)``
       or ``(config, messages, config_text)`` (sync or async); the extension of the first ``file`` part picks the
-      hook and every ``file`` part is passed. ``config`` ``None`` = ``messages`` are errors (400). Other files go
+      hook and every ``file`` part is passed. ``config`` ``None`` = ``messages`` are errors (400).
+      Responses: success ``{"ok": true, "warnings": [str], "warning_details"?: [...]}`` (details only when
+      there are warnings); failure 400 with ``errors: [str]`` and ``error_details: [{sheet, row?, column?,
+      message, path?, line?}]`` (also when a hook raises; then ``detail`` stays the plain message text). Other files go
       to ``xlsx``. ``POST /api/config/import`` exists when ``xlsx`` is on or ``import_hooks`` is given. A request
       body larger than ``max_import_bytes`` (default :data:`MAX_IMPORT_BYTES`) is refused with 413 before it is
       parsed.
@@ -239,7 +256,17 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
 
     from . import __version__ as common_version
     from .config import atomic_write_text, parse_text
-    from .xlsx import XlsxUnavailable, to_yaml
+    from .xlsx import RowError, RowMessage, XlsxUnavailable, error_details, pydantic_errors, to_yaml
+
+    def hook_errors(e: BaseException, filename: str) -> list:
+        """Structured ``errors`` for an exception raised by an import hook (YAML / JSON / EDE parse errors)."""
+        if isinstance(e, ValidationError):
+            return pydantic_errors(e, filename)
+        mark = getattr(e, "problem_mark", None)
+        if isinstance(e, yaml.YAMLError) and mark is not None:
+            return [RowMessage(str(e), RowError(sheet=filename, line=mark.line + 1,
+                                                message=str(getattr(e, "problem", None) or e)))]
+        return [RowMessage(str(e), RowError(sheet=filename, message=str(e)))]
 
     model_cls = config_model or type(engine.config)
 
@@ -415,7 +442,9 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                 except HTTPException:
                     raise
                 except Exception as e:  # parse / decode / zip errors of the product's importer
-                    raise bad(400, e) from None
+                    exc = bad(400, e)
+                    exc.import_errors = hook_errors(e, first.filename or "")
+                    raise exc from None
                 cfg, msgs = res[0], res[1]
                 text = res[2] if len(res) > 2 else None
                 what = f"configuration imported from {', '.join(uploads)}"
@@ -424,17 +453,22 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                 what = f"Excel workbook imported ({first.filename})"
             else:
                 raise bad(400, f"cannot import {first.filename or 'the file'!r}: supported {', '.join(sorted(hooks))}")
-            msgs = [str(m) for m in (msgs or [])]
+            raw = list(msgs or [])
+            msgs = [str(m) for m in raw]
             if cfg is None:
-                raise bad(400, f"{len(msgs)} error(s) in {first.filename or 'the workbook'}", errors=msgs)
+                raise bad(400, f"{len(msgs)} error(s) in {first.filename or 'the workbook'}", errors=raw)
             try:
                 await engine.reload(cfg, text if text is not None else to_yaml(cfg))
             except Exception as e:
-                raise bad(400, "the imported configuration cannot be applied", errors=[str(e)]) from None
+                raise bad(400, "the imported configuration cannot be applied",
+                          errors=hook_errors(e, "config") if isinstance(e, ValidationError) else [str(e)]) from None
             if msgs:
                 what += f", {len(msgs)} warning(s): " + "; ".join(msgs[:5]) + (" ..." if len(msgs) > 5 else "")
             engine.log_event("config", what)
-            return JSONResponse({"ok": True, "warnings": msgs})
+            out = {"ok": True, "warnings": msgs}
+            if msgs:  # structured twin of ``warnings`` (left out when empty, the response stays {"ok", "warnings"})
+                out["warning_details"] = error_details(raw)
+            return JSONResponse(out)
 
         routes.append(Route("/api/config/import", config_import, methods=["POST"]))
 

@@ -162,7 +162,10 @@ def test_import_hooks_dispatch_and_warning_log():
         r = c.post("/api/config/import", files={"file": ("ede.csv", io.BytesIO(b"x"), "text/csv")})
         assert r.status_code == 400 and r.json()["errors"] == ["row 2: bad"] == r.json()["detail"]["errors"]
         r = c.post("/api/config/import", files={"file": ("ede.zip", io.BytesIO(b"x"), "application/zip")})
-        assert r.status_code == 400 and "not a zip" in r.json()["error"] and "errors" not in r.json()
+        # a raising hook keeps its plain-text detail and now also reports errors / error_details (1.4)
+        assert r.status_code == 400 and "not a zip" in r.json()["error"] and r.json()["detail"] == "not a zip file"
+        assert r.json()["errors"] == ["not a zip file"]
+        assert r.json()["error_details"] == [{"sheet": "ede.zip", "message": "not a zip file"}]
         # anything else still goes to the XlsxSchema
         r = c.post("/api/config/import", files={"file": ("book.xlsx", io.BytesIO(b"junk"), "x")})
         assert r.status_code == 400 and r.json()["errors"]

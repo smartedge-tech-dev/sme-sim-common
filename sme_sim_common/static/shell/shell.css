@@ -199,6 +199,23 @@ body.sh-tool .sh-by { overflow: hidden; text-overflow: ellipsis; white-space: no
 /* The vendor area keeps the brand color regardless of the product accent. */
 .sh-about-vendor a:hover, .sh-foot-vendor a:hover { color: var(--vendor-accent); }
 .sh-about-btns { display: flex; justify-content: flex-end; }
+/* import result dialog (Shell.importResult) */
+.sh-import { width: 760px; }
+.sh-import-body { display: flex; flex-direction: column; gap: 10px; padding: 20px 24px; max-height: calc(100dvh - 34px); }
+.sh-import-title { margin: 0; font-size: 15px; }
+.sh-import-summary { margin: 0; font-weight: 600; }
+.sh-import-summary.bad { color: var(--bad); }
+.sh-import-file { margin: 0; color: var(--muted); font-family: var(--mono); font-size: 12px; word-break: break-all; }
+.sh-import-h { margin: 4px 0 0; font-size: 12px; font-weight: 600; }
+.sh-import-h.errors { color: var(--bad); }
+.sh-import-h.warnings { color: var(--warn); }
+.sh-import-scroll { flex: 0 1 auto; min-height: 60px; max-height: 40vh; overflow: auto; border: 1px solid var(--line); }
+.sh-import-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.sh-import-table th, .sh-import-table td { padding: 4px 8px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+.sh-import-table th { position: sticky; top: 0; background: var(--pale); color: var(--muted); font-weight: 600; }
+.sh-import-msg { white-space: pre-wrap; word-break: break-word; }
+.sh-import-path { color: var(--muted); font-family: var(--mono); }
+.sh-import-btns { display: flex; justify-content: flex-end; gap: 8px; }
 
 /* ------------------------------------------------------------------ toasts */
 .sh-toasts { position: fixed; right: 16px; bottom: 36px; z-index: 100; display: flex; flex-direction: column; gap: 8px; max-width: min(420px, calc(100vw - 32px)); }

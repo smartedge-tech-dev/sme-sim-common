@@ -17,6 +17,7 @@ returns ``(config, warnings)`` on success and ``(None, errors)`` on failure and 
 from __future__ import annotations
 
 import io
+import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -38,6 +39,10 @@ __all__ = [
     "flow",
     "convert",
     "pydantic_errors",
+    "RowError",
+    "RowMessage",
+    "parse_row_error",
+    "error_details",
 ]
 
 XLSX_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -148,15 +153,93 @@ def convert(kind: str, v: Any) -> Any:
     raise ValueError(f"unknown column kind {kind!r}")
 
 
+# ---------------------------------------------------------------- structured import messages
+
+@dataclass
+class RowError:
+    """One structured import error / warning: ``sheet`` (sheet or file name, ``""`` when unknown), the 1-based
+    ``row`` and ``column`` header when known, the ``message`` text, the pydantic location ``path``
+    (``"devices.0.name"``) and the 1-based text ``line`` (YAML / EDE files). :meth:`to_dict` leaves out the unknown
+    optional fields; this is the item shape of ``error_details`` / ``warning_details`` in import responses."""
+    sheet: str = ""
+    row: Optional[int] = None
+    column: Optional[str] = None
+    message: str = ""
+    path: Optional[str] = None
+    line: Optional[int] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        d: Dict[str, Any] = {"sheet": self.sheet}
+        if self.row is not None:
+            d["row"] = self.row
+        if self.column is not None:
+            d["column"] = self.column
+        d["message"] = self.message
+        if self.path is not None:
+            d["path"] = self.path
+        if self.line is not None:
+            d["line"] = self.line
+        return d
+
+
+class RowMessage(str):
+    """A plain message string (equal to and serialised as its text) that also carries its :class:`RowError` in
+    ``.detail``. The shared importers return these inside their ``[str]`` error / warning lists, so the text stays
+    exactly as before while :func:`error_details` keeps the structure (e.g. the pydantic ``path``)."""
+    detail: RowError
+
+    def __new__(cls, text: str, detail: RowError) -> "RowMessage":
+        obj = super().__new__(cls, text)
+        obj.detail = detail
+        return obj
+
+
+_ROW_RE = re.compile(r"^(?P<sheet>.+?) row (?P<row>\d+)(?:, column (?P<q>['\"])(?P<column>.*?)(?P=q))?: (?P<message>.*)$",
+                     re.S)
+_LINE_RE = re.compile(r"^line (?P<line>\d+): (?P<message>.*)$", re.S)
+_PREFIX_RE = re.compile(r"^(?P<sheet>.+?) row (?P<row>\d+)$", re.S)
+
+
+def parse_row_error(msg: Any) -> RowError:
+    """Turn one import message into a :class:`RowError`. A :class:`RowMessage` / :class:`RowError` is returned as
+    is; a plain string is parsed from ``"<sheet> row N, column 'x': message"`` (the column part is optional) or
+    ``"line N: message"``; anything else becomes ``RowError(message=<the whole text>)``. Products use this (or
+    :func:`error_details`) for their own string messages."""
+    if isinstance(msg, RowError):
+        return msg
+    detail = getattr(msg, "detail", None)
+    if isinstance(detail, RowError):
+        return detail
+    text = str(msg)
+    m = _ROW_RE.match(text)
+    if m:
+        return RowError(sheet=m["sheet"], row=int(m["row"]), column=m["column"], message=m["message"])
+    m = _LINE_RE.match(text)
+    if m:
+        return RowError(line=int(m["line"]), message=m["message"])
+    return RowError(message=text)
+
+
+def error_details(messages: Optional[Sequence[Any]]) -> List[Dict[str, Any]]:
+    """``[RowError.to_dict(), ...]`` for a list of import messages (see :func:`parse_row_error`)."""
+    return [parse_row_error(m).to_dict() for m in (messages or [])]
+
+
 def pydantic_errors(e: ValidationError, prefix: str, columns: Optional[Sequence[str]] = None) -> List[str]:
-    """``"<prefix>, column 'x': loc: message"`` lines; a location that is not a column is blamed on ``extra``."""
+    """``"<prefix>, column 'x': loc: message"`` lines; a location that is not a column is blamed on ``extra``.
+    The lines are :class:`RowMessage` strings whose ``.detail`` has the sheet / row (parsed from a
+    ``"<sheet> row N"`` prefix, else the whole prefix is the sheet), the column and the pydantic ``path``."""
     cols = set(columns or ())
-    out = []
+    pm = _PREFIX_RE.match(prefix)
+    sheet, row = (pm["sheet"], int(pm["row"])) if pm else (prefix, None)
+    out: List[str] = []
     for err in e.errors():
         loc = [str(x) for x in err["loc"]]
         col = (loc[0] if loc[0] in cols else EXTRA if EXTRA in cols else None) if loc and cols else None
         msg = str(err["msg"]).removeprefix("Value error, ")
-        out.append(f"{prefix}{', column ' + repr(col) if col else ''}: {'.'.join(loc) + ': ' if loc else ''}{msg}")
+        text = f"{prefix}{', column ' + repr(col) if col else ''}: {'.'.join(loc) + ': ' if loc else ''}{msg}"
+        out.append(RowMessage(text, RowError(sheet=sheet, row=row, column=col, message=msg,
+                                             path=".".join(loc) or None)))
     return out
 
 
