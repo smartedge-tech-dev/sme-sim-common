@@ -216,6 +216,29 @@ claude mcp add --transport http sme-ocpp-sim http://127.0.0.1:8082/mcp
   product that keeps `log_format: json` in its config passes that value to `setup_logging` and sets
   `args.log_format` to it before `run_web`.
 
+### Optional token auth
+
+Off by default; with no token nothing changes. `add_common_args` adds `--token` (default `$SME_SIM_TOKEN`, the
+flag wins), and `run_web` then wraps the app in `sme_sim_common.auth.TokenAuthMiddleware` (pure ASGI, HTTP and
+WebSocket, so the UI, the HTTP API, `/ws` and `/mcp` are all covered; `GET /healthz` stays open):
+
+```bash
+sme-x-sim --host 0.0.0.0 --token "$(openssl rand -hex 16)"
+docker run -p 8090:8090 -e SME_SIM_TOKEN=change-me <image>
+```
+
+- Scripts / MCP clients send `Authorization: Bearer <token>`.
+- A browser opens `http://host:port/?token=<token>` once: the token is checked, stored in an HttpOnly,
+  SameSite=Strict cookie (`sme_sim_token_<port>`) and the browser is redirected to the same URL without it.
+  Without the cookie a browser gets a small token form; other clients get `401` (`{"detail", "error"}`).
+  The auto-opened browser URL already carries `?token=`.
+- WebSocket: no / wrong token, or an `Origin` that is not the same host, closes with `1008` (the Origin check only
+  applies when a token is set).
+- `token=` is masked as `token=***` in the uvicorn access log.
+- The token protects only the web UI / HTTP API port, not a product's other ports (Modbus TCP, BACnet/IP, the
+  OCPP Mini CSMS, ...). Products serving their app without `run_web` wrap it themselves:
+  `app = TokenAuthMiddleware(app, token)`.
+
 ### Migration notes
 
 - `state` is an instance attribute of `BaseEngine` (the result of `_build`); a subclass must not define a

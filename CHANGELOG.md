@@ -80,6 +80,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   schema lacks); PUTs the route above. It only opens when the backend says `editable: true`;
   `Shell.behaviorsEditable()` tells the product whether to show its entry, `Shell.behaviorYaml(spec)` renders a
   spec. The shell adds no entry of its own. Strings in en / ja / zh.
+- Optional token auth (`sme_sim_common.auth`): `add_common_args` adds `--token` (default `$SME_SIM_TOKEN`);
+  `run_web` then wraps the app in `TokenAuthMiddleware` (pure ASGI, HTTP + WebSocket, `GET /healthz` open).
+  `Authorization: Bearer`, or `/?token=` once → HttpOnly SameSite=Strict cookie (`sme_sim_token_<port>`) + 302
+  without the token. 401 in the common JSON error shape, a minimal token form for browsers, WebSocket close 1008
+  (also for a cross-origin `Origin`, checked only with a token). `token=` masked in the uvicorn access log; the
+  auto-opened browser URL carries `?token=`; the non-loopback warning says the token covers only the web UI /
+  HTTP API port. No token = no change.
 
 ## [1.3.0] - 2026-11-28
 
