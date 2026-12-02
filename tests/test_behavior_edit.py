@@ -236,3 +236,16 @@ def test_shell_behavior_editor_limits_types_per_point():
     assert "if (Array.isArray(o.kinds))" in js
     assert "!allowed || allowed.includes(x.type) || x.type === spec.type" in js
     assert 'toast(target.reason || t("shell.beh.not_editable", { point: o.point }), "error");' in js
+
+
+def test_unknown_param_did_you_mean():  # #48
+    bad = {"type": "sine", "min": 1, "max": 2, "perod": 3}
+    for fn in (validate_behavior, make_behavior):  # PUT route and config-file path
+        with pytest.raises(ValueError, match=r"unknown parameter .perod. \(did you mean .period.\?"):
+            fn(bad)
+    with pytest.raises(ValueError, match=r"unknown parameter .zzzz. \(known: "):
+        make_behavior({"type": "sine", "zzzz": 1})
+    from sme_sim_common.templates import substitute
+    for text in ("{voltag}", "x{voltag}y"):
+        with pytest.raises(ValueError, match=r"did you mean .voltage.\?"):
+            substitute(text, {"voltage": 1})

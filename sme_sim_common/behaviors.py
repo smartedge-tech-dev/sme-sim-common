@@ -16,6 +16,7 @@ from __future__ import annotations
 import ast
 import bisect
 import csv
+import difflib
 import math
 import random as _random
 import re
@@ -625,12 +626,22 @@ def _relation_errors(kind: str, nums: Dict[str, float]) -> List[str]:
     return errors
 
 
+def _unknown_param_msg(kind: str, key: Any, known: Iterable[str]) -> str:
+    """``unknown parameter 'perod' (did you mean 'period'?; known: ...)`` (#48)."""
+    known = list(known)
+    close = difflib.get_close_matches(str(key), known, n=1)
+    hint = f"did you mean {close[0]!r}?; " if close else ""
+    return f"{kind}: unknown parameter {key!r} ({hint}known: {', '.join(known) or 'none'})"
+
+
 def check_behavior_values(spec: Dict[str, Any]) -> None:
     """Value checks :func:`make_behavior` runs on every spec (also one read from a config file, which may not have
     gone through :func:`validate_behavior`): no non-finite number anywhere, ``sine.period`` > 0 and
-    ``random`` / ``random_walk`` ``min`` <= ``max``. Raises ``ValueError`` listing every problem."""
+    ``random`` / ``random_walk`` ``min`` <= ``max``, and no unknown parameter (with a did-you-mean hint, #48). Raises ``ValueError`` listing every problem."""
     kind = str(spec.get("type"))
     errors = _non_finite(spec, kind)
+    known = [p["name"] for s in BEHAVIOR_SCHEMA if s["type"] == kind for p in s["params"]]
+    errors += [_unknown_param_msg(kind, k, known) for k in spec if k != "type" and k not in known]
     nums: Dict[str, float] = {}
     for s in BEHAVIOR_SCHEMA:
         if s["type"] != kind:
@@ -675,7 +686,7 @@ def validate_behavior(spec: Any, schema: Optional[List[Dict[str, Any]]] = None) 
     pkinds = {p["name"]: p["kind"] for p in types[kind]["params"]}
     for key, v in spec.items():
         if key != "type" and key not in pkinds:
-            errors.append(f"{kind}: unknown parameter {key!r} (known: {', '.join(pkinds) or 'none'})")
+            errors.append(_unknown_param_msg(kind, key, pkinds))
         if pkinds.get(key) not in ("number", "expr"):  # those two check their own value below
             errors += _non_finite(v, f"{kind}: {key!r}")
     nums: Dict[str, float] = {}

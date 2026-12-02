@@ -46,6 +46,7 @@ parameter value with its type. Literal braces are written ``{{`` / ``}}``.
 
 from __future__ import annotations
 
+import difflib
 import os
 import re
 from pathlib import Path
@@ -72,18 +73,24 @@ def env_var_for(app_name: str) -> str:
     return re.sub(r"\W", "_", app_name).upper() + "_TEMPLATES"
 
 
+def _unknown_param(name: Any, value: str, params: Dict[str, Any]) -> ValueError:
+    close = difflib.get_close_matches(str(name), [str(k) for k in params], n=1)
+    hint = f" (did you mean {close[0]!r}?)" if close else ""
+    return ValueError(f"unknown parameter {name!r} in {value!r}{hint}")
+
+
 def substitute(v: Any, params: Dict[str, Any]) -> Any:
     """``{param}`` substitution inside string values (recursively through lists / mappings)."""
     if isinstance(v, str):
         m = _ONE_PLACEHOLDER.match(v)
         if m:
             if m.group(1) not in params:
-                raise ValueError(f"unknown parameter {m.group(1)!r} in {v!r}")
+                raise _unknown_param(m.group(1), v, params)
             return params[m.group(1)]
         try:
             return v.format(**params)
         except KeyError as e:
-            raise ValueError(f"unknown parameter {e.args[0]!r} in {v!r}") from None
+            raise _unknown_param(e.args[0], v, params) from None
         except (IndexError, ValueError) as e:
             raise ValueError(f"bad placeholder in {v!r}: {e} (write literal braces as {{{{ and }}}})") from None
     if isinstance(v, list):
