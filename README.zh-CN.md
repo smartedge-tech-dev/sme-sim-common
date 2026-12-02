@@ -140,6 +140,10 @@ def test_no_reserved_i18n_keys():
 结果用 `atomic_write_text` 写入。两者都保留未改动部分的注释，布局特殊时退回到更大范围的重写。
 
 - `replace_yaml_block(text, "network", value)`：替换一个顶层块。
+- `merge_yaml_text(engine.config_text, data, keys={"devices": "device_id"}, mask="********")`：以当前文本为基准写出
+  `data`，只改有变化的节点（注释、键顺序、引号、flow 风格保留）；列表按注册的键（否则 `name` / `id`）对齐；等于 mask
+  的值视为没变；保证 `yaml.safe_load(结果) == data`（做不到时回退为整份 dump）。`BaseEngine` 在重新生成
+  `config_text` 的地方都用它，在 engine 上设置 `yaml_identity_keys` / `yaml_mask` 即可。
 - `replace_yaml_list_item(text, "chargers", "id", "0123", item)`：只替换 `id` 等于 `"0123"`（按 `str`
   比较）的列表项；没有则把 `item` 追加到末尾；`item=None` 时删除该项。其它项的行和注释原样保留。
 

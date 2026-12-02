@@ -152,6 +152,11 @@ fall back to rewriting more when the layout is unusual.
 - `replace_yaml_list_item(text, "chargers", "id", "0123", item)` replaces only the list item whose `id`
   equals `"0123"` (compared as `str`), appends `item` when there is none, or deletes it with `item=None`;
   the other items keep their lines and comments.
+- `merge_yaml_text(engine.config_text, data, keys={"devices": "device_id"}, mask="********")` returns the text of
+  `data` keeping the layout of the current text: only changed nodes are rewritten, list items are aligned by the
+  registered key (else `name` / `id`), masked values count as unchanged, and `yaml.safe_load(result) == data` is
+  guaranteed (plain dump as fallback). `BaseEngine` uses it wherever `config_text` is regenerated; set
+  `yaml_identity_keys` / `yaml_mask` on the engine. `config_data(model)` gives the set fields of a config.
 - `default_config_path("sme-foo-sim", BUNDLED_DEMO)` returns `~/.sme-foo-sim/config.yaml` (the file used
   without `-c`), copying the bundled demo there on the first run; `user_data_dir("sme-foo-sim")` is
   `~/.sme-foo-sim`.

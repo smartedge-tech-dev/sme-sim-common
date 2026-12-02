@@ -288,7 +288,8 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
     from . import __version__ as common_version
     from .config import atomic_write_text, parse_text
     from .undo import UndoConflict, UndoStore
-    from .xlsx import RowError, RowMessage, XlsxUnavailable, error_details, pydantic_errors, to_yaml
+    from .xlsx import RowError, RowMessage, XlsxUnavailable, error_details, pydantic_errors
+    from .yaml_merge import config_data, merge_yaml_text
 
     def hook_errors(e: BaseException, filename: str) -> list:
         """Structured ``errors`` for an exception raised by an import hook (YAML / JSON / EDE parse errors)."""
@@ -352,6 +353,16 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             raise bad(400, f"expected {what}")
         return data
 
+    def regen_text(cfg) -> str:
+        """config_text for ``cfg`` keeping the layout of the current text (#21): the engine's own
+        ``render_config_text`` when it has one (BaseEngine), else the set fields merged with the engine's
+        ``yaml_identity_keys`` / ``yaml_mask``."""
+        render = getattr(engine, "render_config_text", None)
+        if callable(render):
+            return render(cfg)
+        return merge_yaml_text(engine.config_text, config_data(cfg), getattr(engine, "yaml_identity_keys", None),
+                               mask=getattr(engine, "yaml_mask", None))
+
     async def apply(cfg, text: Optional[str] = None) -> None:
         try:
             await engine.reload(cfg, text)
@@ -392,6 +403,12 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
         except (yaml.YAMLError, ValueError) as e:  # pydantic ValidationError is a ValueError
             raise bad(400, e) from None
         before = engine.config_text
+        mask = getattr(engine, "yaml_mask", None)
+        if isinstance(mask, str) and mask and mask in text:
+            # #21: a text carrying masked secrets never becomes config_text; the product unmasks the model and the
+            # text is re-rendered from it (layout of the current text kept)
+            await apply(cfg, None)
+            return JSONResponse({"ok": True})
         await apply(cfg, text)
         if text != before and text != getattr(engine, "saved_text", None) and _same_yaml(text, before):
             mark = getattr(engine, "mark_dirty", None)
@@ -515,7 +532,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                 raise bad(400, f"{len(msgs)} error(s) in {first.filename or 'the workbook'}", errors=raw)
             before = engine.config_text  # unmasked original text (comments kept) for the undo
             try:
-                await engine.reload(cfg, text if text is not None else to_yaml(cfg))
+                await engine.reload(cfg, text if text is not None else regen_text(cfg))
             except Exception as e:
                 raise bad(400, "the imported configuration cannot be applied",
                           errors=hook_errors(e, "config") if isinstance(e, ValidationError) else [str(e)]) from None
@@ -645,20 +662,15 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                 raise bad(400, e) from None
 
         async def apply_devices(items: list) -> None:
-            data = engine.config.model_dump(mode="json", exclude_unset=True, exclude_none=True)
-            # #17: set_running edits config.simulation in place, so the parent's fields_set lacks "simulation" and
-            # exclude_unset drops the block when the file had none; put it back so pause / time_scale survive.
-            sim = getattr(engine.config, "simulation", None)
-            if isinstance(sim, BaseModel):
-                sim_data = sim.model_dump(mode="json", exclude_unset=True, exclude_none=True)
-                if sim_data:
-                    data["simulation"] = {**data.get("simulation", {}), **sim_data}
+            # set fields only; config_data keeps nested models edited in place (#17: set_running changes
+            # config.simulation without marking the parent's field as set, pause / time_scale must survive)
+            data = dict(config_data(engine.config))
             data[devices_attr] = items
             try:
                 cfg = model_cls.model_validate(data)
             except ValueError as e:
                 raise bad(400, e) from None
-            await apply(cfg, to_yaml(cfg))
+            await apply(cfg, regen_text(cfg))
 
         async def device_create(request: Request):
             body = await json_object(request, "a device object")

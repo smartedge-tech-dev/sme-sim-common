@@ -20,6 +20,8 @@ from typing import Any, Literal, TypeVar, Union
 import yaml
 from pydantic import BaseModel, ConfigDict
 
+from .yaml_merge import config_data, merge_yaml_text  # noqa: F401  (re-exported, #21)
+
 __all__ = [
     "StrictModel",
     "parse_text",
@@ -31,6 +33,8 @@ __all__ = [
     "replace_yaml_list_item",
     "user_data_dir",
     "default_config_path",
+    "merge_yaml_text",
+    "config_data",
 ]
 
 M = TypeVar("M", bound=BaseModel)

@@ -25,6 +25,7 @@ from typing import Any, Deque, Dict, List, Optional, Protocol, Union, runtime_ch
 import yaml
 
 from .config import atomic_write_text, dump_yaml
+from .yaml_merge import config_data, merge_yaml_text
 
 __all__ = ["EngineProtocol", "BaseEngine"]
 
@@ -103,6 +104,13 @@ class BaseEngine(abc.ABC):
     default_tick_seconds = 1.0
     #: Name of the logger behind ``self.logger`` (products set their own, e.g. ``"sme_modbus_sim.engine"``).
     logger_name = "sme_sim_common.engine"
+    #: Identity keys of config lists for the layout-preserving re-dump (:meth:`render_config_text`): list path ->
+    #: key or tuple of keys, e.g. ``{"devices": "device_id", "devices[].objects": "name"}``. Lists not listed here
+    #: are aligned by ``name`` / ``id`` when every item has a unique one, else by index / replaced.
+    yaml_identity_keys: Dict[str, Any] = {}
+    #: Placeholder of masked secrets (e.g. ``"********"``): a config value equal to it is treated as unchanged and
+    #: never written into ``config_text``.
+    yaml_mask: Optional[str] = None
 
     def __init__(self, config: Any, *, config_text: Optional[str] = None,
                  config_path: Optional[Union[str, Path]] = None, base_dir: Optional[Union[str, Path]] = None):
@@ -128,7 +136,7 @@ class BaseEngine(abc.ABC):
         self.validate_config(config)
         self._install(self._build(config))
         self.config = config
-        self.config_text = config_text if config_text is not None else self.dump_config(config)
+        self.config_text = config_text if config_text is not None else self.render_config_text(config, base="")
         #: Config text last written to / read from the config file; ``None`` = no file (always dirty).
         self.saved_text: Optional[str] = self.config_text if self.config_path is not None else None
         self._dirty_last: bool = self.dirty
@@ -146,9 +154,28 @@ class BaseEngine(abc.ABC):
     def validate_config(self, config: Any) -> None:
         """Extra validation before building (raise ``ValueError`` to reject)."""
 
-    def dump_config(self, config: Any) -> str:
-        """Text stored as ``config_text`` when a reload passes none."""
+    def dump_config(self, config: Any) -> Any:
+        """Override to control what :meth:`render_config_text` writes: return a ``dict`` (the config data, merged
+        into the current ``config_text`` keeping its layout) or a ``str`` (used as ``config_text`` as is, the
+        pre-1.5 behaviour). Not overridden: the fields that were set (:func:`~sme_sim_common.yaml_merge.config_data`)
+        are merged. The base implementation returns the plain :func:`~sme_sim_common.config.dump_yaml` text."""
         return dump_yaml(config)
+
+    def render_config_text(self, config: Any, base: Optional[str] = None) -> str:
+        """New ``config_text`` for ``config`` when the text is regenerated (:meth:`config_changed`, :meth:`reload`
+        without text, device edits and imports of the web layer): the config data merged into ``base`` (default the
+        current ``config_text``) with :func:`~sme_sim_common.yaml_merge.merge_yaml_text`, so comments, key order,
+        quoting and flow style of unchanged nodes survive and defaults are not spelled out (sme-sim-common#21)."""
+        if type(self).dump_config is not BaseEngine.dump_config:
+            out = self.dump_config(config)
+            if isinstance(out, str):
+                return out
+            data = out
+        else:
+            data = config_data(config)
+        if base is None:
+            base = self.__dict__.get("config_text") or ""
+        return merge_yaml_text(base, data, self.yaml_identity_keys, mask=self.yaml_mask)
 
     def _install(self, state: Any) -> None:
         self.state = state
@@ -231,8 +258,9 @@ class BaseEngine(abc.ABC):
         self._update_dirty()
 
     def config_changed(self) -> None:
-        """The config objects were changed in place: re-dump ``config_text`` and broadcast a dirty change."""
-        self.config_text = self.dump_config(self.config)
+        """The config objects were changed in place: re-render ``config_text`` (:meth:`render_config_text`, layout
+        of the current text kept) and broadcast a dirty change."""
+        self.config_text = self.render_config_text(self.config)
         self._update_dirty()
 
     def save_config(self, path: Optional[Union[str, Path]] = None) -> Path:
@@ -269,7 +297,7 @@ class BaseEngine(abc.ABC):
                 self.log_event("error", f"reload failed, previous configuration kept: {e}")
                 raise
             self.config = config
-            self.config_text = text if text is not None else self.dump_config(config)
+            self.config_text = text if text is not None else self.render_config_text(config)
             self._sync_simulation()
         self.log_event("config", "configuration reloaded")
         self.publish({"type": "reload"})

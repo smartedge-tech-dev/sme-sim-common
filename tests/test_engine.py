@@ -22,7 +22,7 @@ def test_initial_state_and_text():
     e = make()
     assert e.state == {"pcs1": {"p": 1.5}}
     assert e.config_text == YAML and e.tick_seconds == 0.05
-    assert "devices" in Engine(Config()).config_text  # dumped when no text given
+    assert Engine(Config()).config_text == "{}\n"  # no text given: only the fields that were set (#21)
 
 
 def test_reload_success_broadcasts():
@@ -36,8 +36,8 @@ def test_reload_success_broadcasts():
         msgs = [q.get_nowait() for _ in range(q.qsize())]
         assert msgs[-1] == {"type": "reload"}
         assert any(m["type"] == "log" and m["event"]["level"] == "config" for m in msgs)
-        await e.reload(Config())  # text omitted -> dumped
-        assert "devices: []" in e.config_text
+        await e.reload(Config())  # text omitted -> set fields merged into the current text (none set)
+        assert e.config_text == "{}\n"
 
     asyncio.run(main())
 

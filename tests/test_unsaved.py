@@ -152,14 +152,19 @@ def test_redump_formatting_only_is_not_dirty(tmp_path):
     dumped = Engine(parse_text(YAML, Config)).config_text
     flow = yaml.safe_dump(yaml.safe_load(dumped), default_flow_style=True)  # same data, other layout
     e = Engine(parse_text(YAML, Config), config_text=flow, config_path=f)
-    e.config_changed()  # re-dump (masking / to_yaml): only the formatting changes
-    assert e.config_text == dumped and e.config_text != e.saved_text and not e.dirty
+    e.config_changed()  # re-render (#21): nothing changed, so the flow layout of the current text is kept
+    assert e.config_text == flow and not e.dirty
+    e.config_text = dumped  # a re-dump that only changes the formatting is not dirty either
+    e._update_dirty()
+    assert e.config_text != e.saved_text and not e.dirty
     asyncio.run(e.reload(parse_text(YAML, Config)))
     assert not e.dirty
 
 
 def test_redump_with_defaults_is_not_dirty(eng):
-    eng.config_changed()  # the minimal YAML re-dumped: comments gone, defaults (running, params ...) spelled out
+    eng.config_changed()  # #21: re-rendered into the current text, comments kept and defaults not spelled out
+    assert eng.config_text == eng.saved_text and "# site comment" in eng.config_text and not eng.dirty
+    eng.config_text = eng.dump_config(eng.config)  # the plain re-dump (defaults spelled out) is not dirty either
     assert "time_scale" in eng.config_text and eng.config_text != eng.saved_text and not eng.dirty
     asyncio.run(eng.reload(parse_text(YAML, Config)))
     assert not eng.dirty
