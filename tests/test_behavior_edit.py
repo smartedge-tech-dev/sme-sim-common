@@ -249,3 +249,21 @@ def test_unknown_param_did_you_mean():  # #48
     for text in ("{voltag}", "x{voltag}y"):
         with pytest.raises(ValueError, match=r"did you mean .voltage.\?"):
             substitute(text, {"voltage": 1})
+
+
+def test_make_behavior_unknown_params_follow_product_schema():
+    """#48: make_behavior checks unknown keys against the product's schema, not only the built-in one."""
+    import copy
+    import pytest
+    from sme_sim_common.behaviors import BEHAVIOR_SCHEMA, make_behavior
+
+    with pytest.raises(ValueError, match="did you mean 'period'"):
+        make_behavior({"type": "sine", "perod": 10, "period": 10, "min": 0, "max": 1})
+    schema = copy.deepcopy(BEHAVIOR_SCHEMA)
+    for s in schema:
+        if s["type"] == "sine":
+            s["params"].append({"name": "note", "kind": "text", "default": "", "required": False,
+                                "min": None, "max": None, "choices": None, "path": False})
+    assert make_behavior({"type": "sine", "period": 10, "min": 0, "max": 1, "note": "x"}, schema=schema) is not None
+    with pytest.raises(ValueError, match="unknown parameter 'note'"):
+        make_behavior({"type": "sine", "period": 10, "min": 0, "max": 1, "note": "x"})

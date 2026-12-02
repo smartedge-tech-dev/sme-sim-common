@@ -535,8 +535,13 @@ BEHAVIORS = {
 
 
 def make_behavior(spec: Optional[Dict[str, Any]], base_dir: Optional[Path] = None,
-                  discrete: bool = False, coerce: Optional[Callable[[Any], Any]] = None) -> Optional[Behavior]:
+                  discrete: bool = False, coerce: Optional[Callable[[Any], Any]] = None,
+                  schema: Optional[List[Dict[str, Any]]] = None) -> Optional[Behavior]:
     """Build a behavior; ``base_dir`` resolves relative replay files (the config file's directory).
+
+    ``schema`` (default :data:`BEHAVIOR_SCHEMA`) is the product's behavior schema, the same list it passes to
+    ``create_app(behavior_schema=...)``; unknown parameters are checked against it (#48). A product that adds
+    parameters or types passes its schema here. A type the schema does not list is not checked for unknown keys.
 
     ``discrete`` / ``coerce`` only affect ``replay`` (step-hold and value conversion for the point's datatype;
     the product derives both from its own point model).
@@ -549,7 +554,7 @@ def make_behavior(spec: Optional[Dict[str, Any]], base_dir: Optional[Path] = Non
     cls = BEHAVIORS.get(kind)
     if cls is None:
         raise ValueError(f"unknown behavior type: {kind!r} (known: {', '.join(BEHAVIORS)})")
-    check_behavior_values(spec)
+    check_behavior_values(spec, schema)
     try:
         if cls is Replay:
             return Replay(spec, base_dir, discrete, coerce)
@@ -634,14 +639,16 @@ def _unknown_param_msg(kind: str, key: Any, known: Iterable[str]) -> str:
     return f"{kind}: unknown parameter {key!r} ({hint}known: {', '.join(known) or 'none'})"
 
 
-def check_behavior_values(spec: Dict[str, Any]) -> None:
+def check_behavior_values(spec: Dict[str, Any], schema: Optional[List[Dict[str, Any]]] = None) -> None:
     """Value checks :func:`make_behavior` runs on every spec (also one read from a config file, which may not have
     gone through :func:`validate_behavior`): no non-finite number anywhere, ``sine.period`` > 0 and
     ``random`` / ``random_walk`` ``min`` <= ``max``, and no unknown parameter (with a did-you-mean hint, #48). Raises ``ValueError`` listing every problem."""
     kind = str(spec.get("type"))
     errors = _non_finite(spec, kind)
-    known = [p["name"] for s in BEHAVIOR_SCHEMA if s["type"] == kind for p in s["params"]]
-    errors += [_unknown_param_msg(kind, k, known) for k in spec if k != "type" and k not in known]
+    entry = next((s for s in (BEHAVIOR_SCHEMA if schema is None else schema) if s["type"] == kind), None)
+    if entry is not None:  # a type the schema does not describe is the product's own: no unknown-key check
+        known = [p["name"] for p in entry["params"]]
+        errors += [_unknown_param_msg(kind, k, known) for k in spec if k != "type" and k not in known]
     nums: Dict[str, float] = {}
     for s in BEHAVIOR_SCHEMA:
         if s["type"] != kind:
