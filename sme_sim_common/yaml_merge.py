@@ -156,7 +156,10 @@ def merge_yaml_text(base_text: Optional[str], new_data: Any, keys: Optional[Iden
 
     ``donor``: an older text of the same config (e.g. from before a device was deleted). A list item that is
     inserted and equals an item of a block list of ``donor`` is copied from there as written, with its comment
-    lines, instead of being dumped (undo of a delete, sme-sim-common#28). Unusable donors are ignored.
+    lines, instead of being dumped (undo of a delete, sme-sim-common#28). With ``normalize``, an item of the data
+    that is not in ``base_text`` matches a ``donor`` item at the same list path when their normalized values are
+    equal (``8`` written, ``8.0`` after a coercing model, a default filled in): the donor's raw item is used, so it
+    is copied as written too (sme-sim-common#52). Unusable donors are ignored.
 
     Guarantee: ``yaml.safe_load(result) == new_data``, compared type-aware (``1`` / ``1.0`` / ``True`` differ; after
     mask resolution; with ``normalize``, the written data is the blend described above, which normalizes like
@@ -201,11 +204,13 @@ def merge_yaml_text(base_text: Optional[str], new_data: Any, keys: Optional[Iden
         else:
             blended = _blend(old, eff, on, nn, "", ks)
             eff = {} if blended is _MISSING else blended
+            if donor:
+                eff = _donor_blend(old, eff, donor, normalize)
 
     if json_base:  # #29: a JSON file stays JSON
         if old == eff:
             return base_text or ""
-        out = _dump_json(old, eff, text)
+        out = _dump_json(old, eff, text, ks)
         if crlf:
             out = out.replace("\n", "\r\n")
         return ("﻿" if bom else "") + out
@@ -236,11 +241,73 @@ def merge_yaml_text(base_text: Optional[str], new_data: Any, keys: Optional[Iden
     return ("﻿" if bom else "") + out
 
 
+def _donor_blend(old: Any, eff: Any, donor: str, normalize: Callable[[Any], Any]) -> Any:
+    """``eff`` with each list item that is not in ``old`` (raw) replaced by the raw item of ``donor`` at the same list
+    path whose ``normalize``-d value is the same (sme-sim-common#52). The structures are paired key by key and
+    index by index (a key renamed or a list resized by ``normalize`` is skipped). The result must normalize like
+    ``eff``, else ``eff`` is returned unchanged; so is it when ``donor`` or ``normalize`` fails."""
+    text = donor.lstrip("\ufeff")
+    try:
+        dd = json.loads(text) if _is_json(text) else yaml.safe_load(text)
+        if not isinstance(dd, dict) or not isinstance(eff, dict):
+            return eff
+        dn, en = normalize(copy.deepcopy(dd)), normalize(copy.deepcopy(eff))
+    except Exception:  # noqa: BLE001 - unusable donor / data: no donor items
+        return eff
+
+    def walk(raw: Any, norm: Any, path: str, visit: Callable[[str, list, list], None]) -> None:
+        if isinstance(raw, dict) and isinstance(norm, dict):
+            for k, v in raw.items():
+                if k in norm:
+                    walk(v, norm[k], _join(path, k), visit)
+        elif isinstance(raw, list) and isinstance(norm, list) and len(raw) == len(norm):
+            visit(path + "[]", raw, norm)
+            for r, n in zip(raw, norm):
+                walk(r, n, path + "[]", visit)
+
+    pool: Dict[str, List[Tuple[Any, Any]]] = {}
+    walk(dd, dn, "", lambda p, raw, norm: pool.setdefault(p, []).extend(
+        (r, n) for r, n in zip(raw, norm) if isinstance(r, (dict, list))))
+    known: Dict[str, List[Any]] = {}
+
+    def collect(v: Any, path: str) -> None:
+        if isinstance(v, dict):
+            for k, x in v.items():
+                collect(x, _join(path, k))
+        elif isinstance(v, list):
+            known.setdefault(path + "[]", []).extend(v)
+            for x in v:
+                collect(x, path + "[]")
+
+    collect(old if old is not _MISSING else None, "")
+    out = copy.deepcopy(eff)
+    swapped = []
+
+    def swap(path: str, raw: list, norm: list) -> None:
+        for j, (r, n) in enumerate(zip(raw, norm)):
+            if not isinstance(r, (dict, list)) or any(_eq(r, o) for o in known.get(path, ())):
+                continue
+            hit = next((d for d, dnorm in pool.get(path, ()) if _eq(dnorm, n)), _MISSING)
+            if hit is not _MISSING and not _eq(hit, r):
+                raw[j] = copy.deepcopy(hit)
+                swapped.append(path)
+
+    if not pool:
+        return eff
+    walk(out, en, "", swap)
+    if not swapped:
+        return eff
+    try:
+        return out if _eq(normalize(copy.deepcopy(out)), en) else eff
+    except Exception:  # noqa: BLE001
+        return eff
+
+
 def _dump(data: Any) -> str:
     return yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
 
 
-def _dump_json(old: Any, new: Any, text: str) -> str:
+def _dump_json(old: Any, new: Any, text: str, ids: Optional[Mapping[str, Tuple[str, ...]]] = None) -> str:
     """``new`` as JSON in the style of the JSON ``text`` (whose data is ``old``): key order, indent, escaping and
     final newline of ``text`` (sme-sim-common#29)."""
     indent: Union[int, str, None] = None
@@ -254,19 +321,26 @@ def _dump_json(old: Any, new: Any, text: str) -> str:
                 indent = "\t" if lead.startswith("\t") else len(lead)
                 break
     ascii_only = "\\u" in text and text.isascii()
-    out = json.dumps(_json_order(old, new), indent=indent, ensure_ascii=ascii_only, default=_json_default)
+    out = json.dumps(_json_order(old, new, ids), indent=indent, ensure_ascii=ascii_only, default=_json_default)
     return out + "\n" if text.endswith("\n") else out
 
 
-def _json_order(old: Any, new: Any) -> Any:
-    """``new`` with the dict keys of ``old`` first, in their order (lists aligned by index)."""
+def _json_order(old: Any, new: Any, ids: Optional[Mapping[str, Tuple[str, ...]]] = None,
+                path: str = "") -> Any:
+    """``new`` with the dict keys of ``old`` first, in their order. List items are aligned like the text merge
+    aligns them (:func:`_align` with the identity keys ``ids``), so that an item inserted or removed before another
+    does not hand it its neighbour's key order (sme-sim-common#52)."""
     if isinstance(new, dict):
         o = old if isinstance(old, dict) else {}
         keys = [k for k in o if k in new] + [k for k in new if k not in o]
-        return {k: _json_order(o.get(k), new[k]) for k in keys}
+        return {k: _json_order(o.get(k), new[k], ids, _join(path, k)) for k in keys}
     if isinstance(new, (list, tuple)):
         o = old if isinstance(old, list) else []
-        return [_json_order(o[i] if i < len(o) else None, v) for i, v in enumerate(new)]
+        try:
+            pairs = _align(path, o, list(new), ids or {}, loose=True)
+        except Exception:  # noqa: BLE001 - by index, as before
+            pairs = [i if i < len(o) else None for i in range(len(new))]
+        return [_json_order(o[i] if i is not None else None, v, ids, path + "[]") for i, v in zip(pairs, new)]
     return new
 
 
@@ -676,13 +750,14 @@ class _Composer(yaml.SafeLoader):
         return node
 
 
-def _donor_items(donor: Optional[str]) -> List[Tuple[Any, str]]:
-    """``(value, text)`` of every block list item of ``donor`` that owns its lines; ``text`` is the item with its
-    leading / trailing comment lines, shifted so that its ``-`` is at column 0."""
+def _donor_items(donor: Optional[str]) -> List[Tuple[Any, str, int]]:
+    """``(value, text, blank)`` of every block list item of ``donor`` that owns its lines; ``text`` is the item with
+    its leading / trailing comment lines, shifted so that its ``-`` is at column 0; ``blank`` is the number of blank
+    lines right above it."""
     if not donor:
         return []
     text = donor.lstrip("﻿").replace("\r\n", "\n")
-    out: List[Tuple[Any, str]] = []
+    out: List[Tuple[Any, str, int]] = []
     try:
         m = _Merger(text, {})
         root = m.compose()
@@ -719,7 +794,10 @@ def _donor_items(donor: Optional[str]) -> List[Tuple[Any, str]]:
                 except yaml.YAMLError:
                     continue
                 if isinstance(val, list) and len(val) == 1:
-                    out.append((val[0], frag))
+                    blank = 0  # blank lines separating it from what is above (#52)
+                    while first - blank - 1 >= 0 and not m.lines[first - blank - 1].strip():
+                        blank += 1
+                    out.append((val[0], frag, blank))
 
     walk(root)
     return out
@@ -733,7 +811,7 @@ def _splice(text: str, edits: Sequence[Tuple[int, int, int, int, str]], offset: 
 
 class _Merger:
     def __init__(self, text: str, keys: Mapping[str, Tuple[str, ...]],
-                 donor: Optional[List[Tuple[Any, str]]] = None, expand: bool = False):
+                 donor: Optional[List[Tuple[Any, str, int]]] = None, expand: bool = False):
         if not text.endswith("\n"):
             text += "\n"
         self.text = text
@@ -1429,24 +1507,43 @@ class _Merger:
             if i not in stay:  # removed or moved
                 self._edit(first_of(i), end_of(i), "", keep=i in moved)
         at = first_of(0)
+        floor = 0  # blank lines above this line belong to what is before ``at``
         # in the order of the new text, so that an anchor is defined before the aliases that follow it
         for j, i in enumerate(pairs):
             if i in stay:
                 self._merge(items[i], old[i], new[j], item_path, self._item_ctx(node, i), (node, i))
                 at = end_of(i)
+                floor = bisect.bisect_left(self.starts, at)
                 continue
             if i is not None:
                 self._edit(at, at, self._moved_item(node, i, first_of(i), end_of(i), old[i], new[j], item_path))
                 continue
             one = self._inline(new[j]) if flow_items and isinstance(new[j], (dict, list)) else None
-            was = next((f for v, f in self.donor if _same(v, new[j])), None)
+            was = next(((f, b) for v, f, b in self.donor if _same(v, new[j])), None)
             if was is not None and not flow_items:  # #28: the item as it was written before (undo of a delete)
-                self._edit(at, at, self._indented(was, col, first=True))
+                at, lead = self._donor_spot(at, floor, was[1])
+                floor = bisect.bisect_left(self.starts, at)
+                self._edit(at, at, lead + self._indented(was[0], col, first=True))
             elif one is not None:  # siblings are one-line flow collections: write the new item the same way
                 self._edit(at, at, " " * col + "- " + one + "\n")
             else:
                 self._edit(at, at, self._indented(self._block([new[j]]), col, first=True))
         return True
+
+    def _donor_spot(self, at: int, floor: int, blank: int) -> Tuple[int, str]:
+        """Where a donor item inserted at offset ``at`` goes so that ``blank`` blank lines are above it, as in the
+        donor (#52): after that many lines of the blank run around ``at`` (not above line ``floor``), plus the blank
+        lines the run lacks."""
+        ln = bisect.bisect_left(self.starts, at)
+        if ln >= len(self.starts) or self.starts[ln] != at:
+            return at, ""
+        lo = ln
+        while lo - 1 >= floor and not self.lines[lo - 1].strip():
+            lo -= 1
+        hi = ln
+        while hi < len(self.lines) and not self.lines[hi].strip():
+            hi += 1
+        return self.starts[lo + min(blank, hi - lo)], "\n" * max(0, blank - (hi - lo))
 
     def _moved_item(self, seq: SequenceNode, i: int, lo: int, hi: int, old: Any, new: Any, path: str) -> str:
         """Text ``text[lo:hi]`` of block list item ``i`` with its comment lines, merged from ``old`` to ``new``, to

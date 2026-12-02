@@ -4,6 +4,21 @@ All notable changes to sme-sim-common are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.0.0rc2] - 2026-12-02
+
+### Fixed
+- Undoing a device delete after other edits restores the device exactly as written, with its comments and the
+  blank lines above it, even when the product model coerces values or fills in defaults: the raw item of the
+  pre-delete text is re-inserted and `donor` matching compares through `yaml_normalize`; .json configs keep each
+  list item's own key order when items are deleted or restored (#52).
+- `PUT /api/config`: errors raised by the product's reload (build / bind errors, ValidationErrors) return located
+  `error_details` (path / line) like device config PUT and import; errors that cannot be located are unchanged
+  (#53).
+
+### Product integration
+- Pin `sme-sim-common==2.0.0rc2`. A product whose model coerces values needs `yaml_normalize` for #52 (already
+  required for coercing models).
+
 ## [2.0.0rc1] - 2026-12-02
 
 Major version: products' released versions depend on `sme-sim-common<2`, so they never pick up this release.

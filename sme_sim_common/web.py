@@ -307,7 +307,8 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
     ``PUT /api/devices/{device}/config`` body that does not parse or validate answers 400 with located errors
     (:func:`sme_sim_common.config_errors.config_put_error`: ``detail`` / ``error`` one string, plus ``errors`` and
     ``error_details`` with ``path`` / ``line``); ``config_errors`` (``{"locate": fn, "hints": fn, "extra": fn,
-    "item_keys": (...)}``, optional) is passed to :func:`~sme_sim_common.config_errors.locate_errors`.
+    "item_keys": (...)}``, optional) is passed to :func:`~sme_sim_common.config_errors.locate_errors`. An error
+    raised by ``engine.reload`` for a ``PUT /api/config`` text is located the same way when it can be (#53).
     """
     import asyncio
     import json
@@ -493,13 +494,29 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
         run.__name__, run.__doc__ = fn.__name__, fn.__doc__
         return run
 
-    async def apply(cfg, text: Optional[str] = None) -> None:
+    def reload_error(e: BaseException, source: Optional[str]) -> HTTPException:
+        """400 for an error raised by ``engine.reload`` of a whole config text (#53): located like a parse /
+        validation error of that text (``error_details`` with ``path`` / ``line``, see :func:`text_error`) when
+        the error can be located there (a pydantic ``loc``, the ``config_errors`` ``locate`` hook, an exception
+        carrying ``line``); otherwise the plain ``bad(400, e)`` as before."""
+        if source is not None:
+            try:
+                http = config_put_error(e, source, **{"model": model_cls, **error_hooks})
+            except Exception:  # noqa: BLE001 - best effort: locating must never hide the error itself
+                http = None
+            if http is not None and any(m.detail.path or m.detail.line for m in http.import_errors):
+                return http
+        return bad(400, e)
+
+    async def apply(cfg, text: Optional[str] = None, source: Optional[str] = None) -> None:
+        """``engine.reload(cfg, text)``; a failure is a 400 and the old config keeps running. ``source``: the
+        config text the user sent, to locate the failure in (#53)."""
         try:
             await engine.reload(cfg, text)
         except HTTPException:
             raise
         except Exception as e:  # validation, behavior compile, bind errors: the old config keeps running
-            raise bad(400, e) from None
+            raise reload_error(e, source) from None
 
     # ---- core
 
@@ -534,15 +551,16 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             cfg = parse_text(text, model_cls)
         except (yaml.YAMLError, ValueError) as e:  # pydantic ValidationError is a ValueError
             raise text_error(e, text, model_cls) from None
+        sent = text  # #53: reload errors are located in the text as sent (before json_text)
         text = json_text(text)
         before = engine.config_text
         mask = getattr(engine, "yaml_mask", None)
         if isinstance(mask, str) and mask and mask in text:
             # #21: a text carrying masked secrets never becomes config_text; the product unmasks the model and the
             # text is re-rendered from it (layout of the current text kept)
-            await apply(cfg, None)
+            await apply(cfg, None, source=sent)
             return JSONResponse({"ok": True})
-        await apply(cfg, text)
+        await apply(cfg, text, source=sent)
         if text != before and _same_yaml(text, before):
             # comment / formatting-only edit: invisible to the parsed comparison. mark_text_edited keeps saved_text,
             # so putting the saved text back is clean again (#31); engines without it fall back to mark_dirty
@@ -887,6 +905,32 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             engine.log_event("config", f"device {device} duplicated as {name}")
             return JSONResponse({"ok": True, "name": name, "device": dev})
 
+        def written_device(text: Optional[str], i: int, gone: dict) -> Optional[dict]:
+            """The item of device ``gone`` (data of item ``i``) as written in config ``text`` (#52), or None when the
+            text does not hold it as is (not parsable, a text format the product owns, ...)."""
+            if not text or not text.strip():
+                return None
+            try:
+                field = (model_cls.model_fields.get(devices_attr) if isinstance(model_cls, type) else None)
+                names = [devices_attr] + ([field.alias] if field is not None and field.alias else [])
+                body = text.lstrip("\ufeff")
+                data = json.loads(body) if body.lstrip().startswith(("{", "[")) else load_yaml(body)
+                listed = next((data[n] for n in names
+                               if isinstance(data, dict) and isinstance(data.get(n), list)), None)
+                if listed is None:
+                    return None
+                # its old position first, then any other item: whichever validates to the device's data
+                for raw in ([listed[i]] if i < len(listed) else []) + listed:
+                    if isinstance(raw, dict):
+                        try:
+                            if dump_item(item_model.model_validate(raw)) == gone:
+                                return raw
+                        except ValueError:
+                            continue
+            except Exception:  # noqa: BLE001 - not this text's format: the validated data is re-inserted
+                return None
+            return None
+
         async def device_delete(request: Request):
             device = request.path_params["device"]
             i, old = device_or_404(device)
@@ -919,7 +963,10 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                             engine.set_running(*clock)  # #17: keep run / pause / scale
                     else:  # other edits since: re-insert it, copying its old lines when the data is unchanged
                         now = [dump_item(d) for d in device_items()]
-                        now.insert(min(i, len(now)), gone)  # back at its old list position
+                        # #52: the device as written in the text, not the validated data, so that it equals the
+                        # donor's item (coerced values, defaults filled in by the model would not)
+                        raw = written_device(before, i, gone)
+                        now.insert(min(i, len(now)), gone if raw is None else raw)  # back at its old list position
                         await apply_devices(now, donor=before)
                     engine.log_event("config", f"device {device} restored")
                     if device_restore_hook is None:
