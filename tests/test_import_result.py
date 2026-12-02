@@ -1,5 +1,8 @@
 """Structured import errors (1.4 D): RowError / error_details next to the unchanged ``errors`` / ``warnings``."""
 import io
+import json
+import shutil
+import subprocess
 
 import pytest
 from pydantic import ValidationError
@@ -91,3 +94,19 @@ def test_shell_import_result_api():
         assert js.count(f'"{lang_key}":') == 3
     assert 'id: "sh-import-result"' in js
     assert "fetch = " not in js and "window.fetch" not in js  # never wraps / watches requests
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="node not installed")
+def test_copy_text_is_localized_in_node():
+    js = (STATIC_DIR / "shell" / "shell.js").read_text(encoding="utf-8")
+    src = js[js.index("  function importCopyLines"):js.index("  function importTable")]
+    ja = {"shell.import.errors": "エラー（{n}）", "shell.import.sheet": "シート", "shell.import.row": "行",
+          "shell.import.column": "列", "shell.import.message": "メッセージ"}
+    script = ("const S = " + json.dumps(ja) + ";\nconst t = (k, v) => S[k].replace(/\\{(\\w+)\\}/g, (_, n) => v[n]);\n"
+              + src + "\nprocess.stdout.write(JSON.stringify([importCopyLines('errors', ["
+              "{text: \"CSV row 2, column 'table': bad\\tvalue\", sheet: 'CSV', row: 2, column: 'table', "
+              "message: 'bad\\tvalue'}, {text: 'line 7: x', sheet: '', line: 7, message: 'x', path: 'a.b'}]), "
+              "importCopyLines('warnings', [])]));")
+    out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True,
+                                    encoding="utf-8").stdout)
+    assert out == [["", "エラー（2）", "シート\t行\t列\tメッセージ", "CSV\t2\ttable\tbad value", "\t7\t\ta.b: x"], []]

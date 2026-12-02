@@ -620,6 +620,16 @@
     ta.remove();
     return ok;
   }
+  // "Copy all" text: one tab-separated block per section, header and labels in the UI language (the backend
+  // message itself is copied as-is).
+  function importCopyLines(kind, rows) {
+    if (!rows.length) return [];
+    const cell = (v) => (v == null ? "" : String(v).replace(/[\t\r\n]+/g, " "));
+    return ["", t(`shell.import.${kind}`, { n: rows.length }),
+      ["sheet", "row", "column", "message"].map((k) => t(`shell.import.${k}`)).join("\t"),
+      ...rows.map((r) => [r.sheet, r.row != null ? r.row : r.line, r.column,
+        (r.path ? `${r.path}: ` : "") + (r.message != null ? r.message : r.text)].map(cell).join("\t"))];
+  }
   function importTable(kind, rows) {
     if (!rows.length) return null;
     const cell = (v) => h("td", null, v == null ? "" : String(v));
@@ -645,8 +655,7 @@
     if (!errors.length && !warnings.length) return Promise.resolve(false);
     const summary = o.summary || (failed ? t("shell.import.failed", { n: errors.length }) : t("shell.import.warned", { n: warnings.length }));
     const lines = [o.file ? `${summary} (${o.file})` : summary];
-    if (errors.length) lines.push("", t("shell.import.errors", { n: errors.length }), ...errors.map((x) => x.text));
-    if (warnings.length) lines.push("", t("shell.import.warnings", { n: warnings.length }), ...warnings.map((x) => x.text));
+    lines.push(...importCopyLines("errors", errors), ...importCopyLines("warnings", warnings));
     const copyBtn = h("button", { type: "button", class: "btn", id: "sh-import-copy" }, t("shell.import.copy"));
     const dlg = h("dialog", { id: "sh-import-result", class: "sh-dialog sh-import", "aria-labelledby": "sh-import-title" },
       h("form", { method: "dialog", class: "sh-import-body" },
@@ -928,7 +937,12 @@
     const k = ev && (ev.kind != null ? ev.kind : ev.level);
     return k == null ? "" : String(k);
   }
-  function stamp() { return new Date().toISOString().slice(0, 19).replace(/[-:T]/g, ""); }
+  // File name time stamp in local time (yyyyMMddHHmmss), matching the times shown in the UI.
+  function stamp(d) {
+    const x = d || new Date();
+    const p = (n) => String(n).padStart(2, "0");
+    return `${x.getFullYear()}${p(x.getMonth() + 1)}${p(x.getDate())}${p(x.getHours())}${p(x.getMinutes())}${p(x.getSeconds())}`;
+  }
   function logFilter(host, opts) {
     if (!feature("logFilter")) return null;
     const o = opts || {};
