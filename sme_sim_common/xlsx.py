@@ -482,8 +482,12 @@ class XlsxSchema:
 
     # ------------------------------------------------------------ reading
 
-    def read_sheet(self, ws, errors: List[str], warnings: List[str], title: Optional[str] = None) -> List[SheetRow]:
-        """Read a sheet as :class:`SheetRow` s (non-empty, non-comment rows). Conversion and required-column
+    def read_sheet(self, ws, errors: List[str], warnings: List[str], title: Optional[str] = None,
+                   extra_help: Optional[Sequence[Tuple[str, str]]] = None) -> List[SheetRow]:
+        """Read a sheet as :class:`SheetRow` s (non-empty, non-comment rows). The first row after the header is the
+        help row, skipped, when its first cell starts with ``#`` or when every other cell equals the help text of
+        its column (``extra_help``: the ``(header, help)`` pairs of dynamic columns; a column without help text
+        matches an empty cell), whatever its first cell says (sme-sim-common#41). Conversion and required-column
         errors are appended to ``errors`` (``"<sheet> row N, column 'x': reason"``) and mark the row not ok.
         A sheet with more rows than its cap (``Sheet.max_rows``, else :attr:`max_rows`) is an error; reading
         stops at the cap."""
@@ -491,6 +495,9 @@ class XlsxSchema:
         cap = sheet.max_rows if sheet.max_rows is not None else self.max_rows
         known = set(sheet.headers)
         header: Optional[Dict[int, str]] = None
+        names: Dict[int, str] = {}
+        helps = {_norm(h): str(d or "").strip() for h, d in [*sheet.columns, *(extra_help or ())]}
+        help_next = False
         out: List[SheetRow] = []
         for row_no, values in enumerate(ws.iter_rows(values_only=True), 1):
             if row_no > cap:
@@ -501,8 +508,13 @@ class XlsxSchema:
             first = next((v for v in values if not _blank(v)), None)
             if isinstance(first, str) and first.lstrip().startswith("#"):
                 continue
+            if help_next:
+                help_next = False
+                if self._is_help_row(values, names, helps):
+                    continue
             if header is None:
-                header = {}
+                header, help_next = {}, True
+                names = {i: _norm(v) for i, v in enumerate(values) if _norm(v)}
                 for i, v in enumerate(values):
                     name = _norm(v)
                     if not name:
@@ -533,6 +545,32 @@ class XlsxSchema:
             out.append(SheetRow(row_no, conv, raw, ok=len(errors) == n))
         return out
 
+    @staticmethod
+    def _is_help_row(values: Sequence[Any], names: Dict[int, str], helps: Dict[str, str]) -> bool:
+        """Every cell but the first equals the help text of its column (blank = no help), and at least one of
+        them has help text (a row of blanks after the first cell is data)."""
+        width = max(len(values), max(names, default=-1) + 1)
+        some = False
+        for i in range(1, width):
+            want = helps.get(names[i], "") if i in names else ""
+            v = values[i] if i < len(values) else None
+            got = "" if _blank(v) else str(v).strip()
+            if got != want:
+                return False
+            some = some or bool(want)
+        return some
+
+    def _extra_help(self, base: Any) -> Dict[str, List[Tuple[str, str]]]:
+        """Help texts of the dynamic columns an export of ``base`` writes (best effort, for :meth:`read_sheet`)."""
+        if self.export_rows is None or base is None:
+            return {}
+        try:
+            res = self.export_rows(base)
+            cols = res[1] if isinstance(res, tuple) and len(res) >= 2 else None
+            return {t: [(str(h), str(d or "")) for h, d in c] for t, c in (cols or {}).items()}
+        except Exception:  # noqa: BLE001 - a product hook bug only loses the dynamic help texts
+            return {}
+
     def import_xlsx(self, data: bytes, base: Any = None) -> Tuple[Any, List[str]]:
         """``(config, warnings)`` on success, ``(None, errors)`` on failure; never raises."""
         try:
@@ -553,7 +591,8 @@ class XlsxSchema:
                     errors.append(f"sheet {title!r} is missing")
             if errors:
                 return None, errors
-            tables = {t: (self.read_sheet(wb[t], errors, warnings, t) if t in wb.sheetnames else [])
+            extra = self._extra_help(base)
+            tables = {t: (self.read_sheet(wb[t], errors, warnings, t, extra.get(t)) if t in wb.sheetnames else [])
                       for t in self.sheets}
             try:
                 cfg = self.build(tables, base, errors, warnings)
