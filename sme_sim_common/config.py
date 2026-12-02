@@ -8,6 +8,7 @@ made generic over the product's config model.
 
 from __future__ import annotations
 
+import codecs
 import json
 import os
 import re
@@ -28,6 +29,7 @@ __all__ = [
     "load_file",
     "dump_yaml",
     "atomic_write_text",
+    "write_config_text",
     "splice_yaml_block",
     "replace_yaml_block",
     "replace_yaml_list_item",
@@ -114,6 +116,27 @@ def atomic_write_text(path: Union[str, Path], text: str, encoding: str = "utf-8"
         except OSError:
             pass
         raise
+
+
+def write_config_text(path: Union[str, Path], text: str, encoding: str = "utf-8") -> None:
+    """Write a config text atomically keeping the line ends and byte order mark of the file it replaces.
+
+    Config texts live in memory with LF line ends (files are read with universal newlines), so writing them back
+    as is turns a CRLF file into an LF one and shows the whole file as changed. When ``path`` exists and uses CRLF
+    (its first line end is CRLF), LF is written as CRLF; when it starts with a UTF-8 BOM, the BOM is kept. A new
+    file, or a text that already has CRLF / a BOM, is written as given."""
+    p = Path(path)
+    try:
+        with open(p, "rb") as f:
+            head = f.read(65536)
+    except OSError:
+        head = b""
+    if head.startswith(codecs.BOM_UTF8) and not text.startswith("\ufeff"):
+        text = "\ufeff" + text
+    nl = head.find(b"\n")
+    if nl > 0 and head[nl - 1:nl] == b"\r" and "\r\n" not in text:
+        text = text.replace("\n", "\r\n")
+    atomic_write_text(p, text, encoding)
 
 
 def splice_yaml_block(text: str, key: str, block: str) -> str:

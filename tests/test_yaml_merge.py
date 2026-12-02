@@ -376,3 +376,30 @@ def test_engine_yaml_normalize_hook():
     e = Norm(parse_text(YAML, Config), config_text=YAML)
     asyncio.run(e.reload(Config.model_validate(e.config.model_dump())))  # full rebuild: nothing to write
     assert e.config_text == YAML
+
+
+# ---------------------------------------------------------------- CRLF / BOM files on save (1.5.1)
+
+
+def test_save_keeps_crlf_and_bom_of_the_file(tmp_path):
+    from sme_sim_common.config import load_file, write_config_text
+
+    f = tmp_path / "site.yaml"
+    f.write_bytes(b"\xef\xbb\xbf" + YAML.replace("\n", "\r\n").encode())
+    text = f.read_text(encoding="utf-8-sig")  # universal newlines: LF in memory, like the products
+    e = Engine(load_file(f, Config), config_text=text, config_path=f)
+    e.config.devices[0].points[0].value = 2.0
+    e.config_changed()
+    e.save_config()
+    raw = f.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf") and raw.count(b"\r\n") == raw.count(b"\n")
+    assert changed(YAML, raw[3:].decode().replace("\r\n", "\n")) == ["-        value: 1.5", "+        value: 2.0"]
+    with TestClient(make_base_app(e, manage_engine=False)) as c:  # the web Save route too
+        e.config.devices[0].unit = 7
+        e.config_changed()
+        assert c.post("/api/config/save").status_code == 200
+    raw = f.read_bytes()
+    assert b"    unit: 7\r\n" in raw and raw.count(b"\r\n") == raw.count(b"\n")
+    new = tmp_path / "new.yaml"
+    write_config_text(new, "a: 1\n")
+    assert new.read_bytes() == b"a: 1\n"

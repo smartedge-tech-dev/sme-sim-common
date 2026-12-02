@@ -24,7 +24,7 @@ from typing import Any, Deque, Dict, List, Optional, Protocol, Union, runtime_ch
 
 import yaml
 
-from .config import atomic_write_text, dump_yaml
+from .config import dump_yaml, write_config_text
 from .yaml_merge import config_data, merge_yaml_text
 
 __all__ = ["EngineProtocol", "BaseEngine"]
@@ -276,7 +276,7 @@ class BaseEngine(abc.ABC):
         target = Path(path) if path is not None else self.config_path
         if target is None:
             raise ValueError("no config file; give a path to save to")
-        atomic_write_text(target, self.config_text)
+        write_config_text(target, self.config_text)
         self.config_path = target
         self.log_event("config", f"configuration saved to {target}")
         self.mark_saved()
