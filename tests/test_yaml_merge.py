@@ -573,8 +573,105 @@ def test_self_referencing_and_shared_anchors():  # sme-sim-common#33: recursion 
     assert merge_yaml_text(cyc, d2, mask="***") == out
     shared = "base: &b\n  port: 1  # p\nx: *b\nl:\n  - *b\ny: 2  # why\n"
     same = {"base": {"port": 7}, "x": {"port": 7}, "l": [{"port": 7}], "y": 2}
-    out = merge_yaml_text(shared, same)  # a changed block list with an alias item is rewritten as a whole
-    assert out == "base: &b\n  port: 7  # p\nx: *b\nl:\n- port: 7\ny: 2  # why\n"
+    out = merge_yaml_text(shared, same)  # #40: the anchor is edited, every alias (also the list item) stays
+    assert out == "base: &b\n  port: 7  # p\nx: *b\nl:\n  - *b\ny: 2  # why\n"
     apart = {"base": {"port": 1}, "x": {"port": 7}, "l": [{"port": 8}], "y": 2}
     out = merge_yaml_text(shared, apart)
-    assert _typed_eq(yaml.safe_load(out), apart) and "# p" in out and "# why" in out
+    assert out == "base: &b\n  port: 1  # p\nx:\n  port: 7\nl:\n  - port: 8\ny: 2  # why\n"
+
+
+# ---- sme-sim-common#40: shared anchors are edited in place
+
+ANCHORED = """# top
+devices:
+  - name: A  # a
+    unit_id: 1
+    params: &p {voltage_v: 230}
+    template: power_meter
+  # dev B
+  - name: B
+    unit_id: 2
+    template: power_meter
+    params: *p
+"""
+
+
+def _no_dump(monkeypatch):
+    from sme_sim_common import yaml_merge
+
+    def boom(_data):
+        raise AssertionError("whole-document dump")
+    monkeypatch.setattr(yaml_merge, "_dump", boom)
+
+
+def _check(base, data):
+    out = merge_yaml_text(base, data)
+    assert _typed_eq(yaml.safe_load(out), data)
+    return out
+
+
+def test_anchor_changed_for_one_use_detaches_the_others(monkeypatch):  # the issue's reproduction
+    _no_dump(monkeypatch)
+    data = yaml.safe_load(ANCHORED)
+    data["devices"][0]["params"] = {"voltage_v": 240}
+    out = _check(ANCHORED, data)
+    assert out == ANCHORED.replace("230", "240").replace("params: *p", "params:\n      voltage_v: 230")
+    loaded = yaml.safe_load(out)
+    assert loaded["devices"][0]["params"]["voltage_v"] == 240 and loaded["devices"][1]["params"]["voltage_v"] == 230
+
+
+def test_anchor_changed_for_every_use_edits_the_anchor(monkeypatch):
+    _no_dump(monkeypatch)
+    data = yaml.safe_load(ANCHORED)
+    data["devices"][0]["params"]["voltage_v"] = 240  # the shared dict: both uses change
+    assert _check(ANCHORED, data) == ANCHORED.replace("230", "240")
+
+
+def test_alias_use_diverging_is_written_out(monkeypatch):
+    _no_dump(monkeypatch)
+    data = yaml.safe_load(ANCHORED)
+    data["devices"][1]["params"] = {"voltage_v": 240}
+    assert _check(ANCHORED, data) == ANCHORED.replace("params: *p", "params:\n      voltage_v: 240")
+
+
+def test_anchor_owner_removed_or_moved_after_its_alias(monkeypatch):
+    _no_dump(monkeypatch)
+    data = yaml.safe_load(ANCHORED)
+    del data["devices"][0]
+    out = _check(ANCHORED, data)
+    assert "# top" in out and "# dev B" in out and "*p" not in out and "# a" not in out
+    data = yaml.safe_load(ANCHORED)
+    data["devices"].reverse()
+    out = _check(ANCHORED, data)
+    assert "# top" in out and "# dev B" in out and "  - name: A  # a" in out and "*p" not in out
+
+
+def test_anchored_scalar_keeps_its_anchor(monkeypatch):
+    _no_dump(monkeypatch)
+    base = "t: &t 5  # t\nu: *t\n"
+    assert _check(base, {"t": 6, "u": 5}) == "t: &t 6  # t\nu: 5\n"
+    assert _check(base, {"t": 6, "u": 6}) == "t: &t 6  # t\nu: *t\n"
+    assert _check(base, {"t": 5, "u": 6}) == "t: &t 5  # t\nu: 6\n"
+
+
+MERGED = "base: &base\n  a: 1  # a\n  b: 2\ndev:  # d\n  <<: *base\n  b: 3  # bb\nz: 1  # z\n"
+
+
+def test_merge_key_kept(monkeypatch):
+    _no_dump(monkeypatch)
+    data = yaml.safe_load(MERGED)
+    data["dev"]["b"] = 4  # the override changed
+    assert _check(MERGED, data) == MERGED.replace("b: 3", "b: 4")
+    data = yaml.safe_load(MERGED)
+    data["dev"]["a"] = 7  # an inherited value changed: becomes an explicit entry
+    assert _check(MERGED, data) == MERGED.replace("  b: 3  # bb\n", "  b: 3  # bb\n  a: 7\n")
+    data = yaml.safe_load(MERGED)
+    data["base"]["a"] = data["dev"]["a"] = 5  # the base changed for every use
+    assert _check(MERGED, data) == MERGED.replace("a: 1", "a: 5")
+    data = yaml.safe_load(MERGED)
+    data["base"]["a"] = 5  # the base changed, dev keeps the old values: its source is written out
+    out = _check(MERGED, data)
+    assert out == MERGED.replace("a: 1", "a: 5").replace("<<: *base", "<<:\n    a: 1\n    b: 2")
+    data = yaml.safe_load(MERGED)
+    del data["dev"]["a"]  # an inherited key removed
+    assert _check(MERGED, data) == MERGED.replace("<<: *base", "<<: {}")

@@ -18,6 +18,11 @@ everything else stay byte for byte.
 * New content is dumped with PyYAML using the file's indentation (mapping indent, indented / indentless lists).
 * Values are compared type-aware (:func:`_eq`): ``1``, ``1.0`` and ``True`` are different values, so a change of
   type alone is written back (sme-sim-common#32).
+* Anchors and aliases (sme-sim-common#40): positions of alias tokens are recorded while composing (PyYAML gives the
+  anchored node for an alias). An alias use keeps its ``*name`` while the anchor, defined before it in the new text,
+  reads the value of the use; otherwise only that alias token is replaced by the value and the anchor stays for the
+  other uses. An edit of the anchored node itself edits the anchor (all uses that changed the same way stay aliases).
+  Merge keys (``<<: *base``) stay; values that differ from the inherited ones become explicit entries.
 * The result is checked: ``yaml.safe_load(result) == new data`` (type-aware, after mask resolution). If not, or the
   base text is empty / JSON / not a YAML mapping / does not parse, the plain
   :func:`sme_sim_common.config.dump_yaml` output of the new data is returned instead (comments are then lost).
@@ -30,11 +35,11 @@ import copy
 import datetime as _dt
 import json
 import logging
-import re
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import yaml
 from pydantic import BaseModel
+from yaml.events import AliasEvent
 from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 
 __all__ = ["merge_yaml_text", "config_data", "IdentityKeys", "AUTO_IDENTITY_KEYS"]
@@ -50,9 +55,9 @@ IdentityKeys = Mapping[str, Union[str, Sequence[str]]]
 AUTO_IDENTITY_KEYS: Tuple[str, ...] = ("name", "id")
 
 _MISSING = object()
+_KEEP = object()  # a node whose text is not edited
 _PLAIN_TYPES = (bool, int, float, str)
 _KEY_MARK = "__sme_sim_common_merge_key__"
-_ALIAS = re.compile(r"\*[^\s,\[\]{}]+")
 
 
 class _Fallback(Exception):
@@ -203,16 +208,21 @@ def merge_yaml_text(base_text: Optional[str], new_data: Any, keys: Optional[Iden
     if isinstance(old, dict) and isinstance(eff, dict) and eff:
         if _eq(old, eff):
             return base_text or ""
-        try:
-            out = _Merger(text, ks, _donor_items(donor)).run(old, eff)
-            if not _eq(yaml.safe_load(out), eff):
-                log.debug("in-place YAML merge did not round-trip; dumping the whole document")
-                out = None
-        except _Fallback:
+        donor_items = _donor_items(donor)
+        # second try (only with aliases in the text): every alias use written out as its value (#40)
+        for expand in (False, True) if "*" in text else (False,):
+            try:
+                out = _Merger(text, ks, donor_items, expand).run(old, eff)
+                if _eq(yaml.safe_load(out), eff):
+                    break
+                log.debug("in-place YAML merge did not round-trip (expand=%s)", expand)
+            except _Fallback:
+                pass
+            except Exception:  # noqa: BLE001 - never lose a save over the layout
+                log.debug("in-place YAML merge failed (expand=%s)", expand, exc_info=True)
             out = None
-        except Exception:  # noqa: BLE001 - never lose a save over the layout
-            log.debug("in-place YAML merge failed; dumping the whole document", exc_info=True)
-            out = None
+        if out is None:
+            log.debug("in-place YAML merge impossible; dumping the whole document")
     if out is None:
         out = _dump(eff)
     if crlf:
@@ -634,6 +644,29 @@ def _eq_in(a: Any, b: Any, seen: set) -> bool:
 # ---------------------------------------------------------------------------------------------------- text merge
 
 
+class _Composer(yaml.SafeLoader):
+    """The SafeLoader composer, also recording where every alias (``*name``) and anchor (``&name``) is written.
+
+    PyYAML hands out the anchored node itself for an alias, so the node carries no position of the alias
+    (sme-sim-common#40). The alias token is recorded per use: ``(id(parent), item index or id(key node))``."""
+
+    def __init__(self, stream: str):
+        super().__init__(stream)
+        self.alias_marks: Dict[Tuple[int, int], Tuple[int, int]] = {}
+        self.anchor_marks: Dict[int, int] = {}  # id(anchored node) -> index of its ``&name``
+
+    def compose_node(self, parent: Optional[Node], index: Any) -> Node:  # type: ignore[override]
+        event = self.peek_event()
+        node = super().compose_node(parent, index)
+        if isinstance(event, AliasEvent):
+            if parent is not None and index is not None:
+                ix = index if isinstance(index, int) else id(index)
+                self.alias_marks[(id(parent), ix)] = (event.start_mark.index, event.end_mark.index)
+        elif getattr(event, "anchor", None):
+            self.anchor_marks[id(node)] = event.start_mark.index
+        return node
+
+
 def _donor_items(donor: Optional[str]) -> List[Tuple[Any, str]]:
     """``(value, text)`` of every block list item of ``donor`` that owns its lines; ``text`` is the item with its
     leading / trailing comment lines, shifted so that its ``-`` is at column 0."""
@@ -643,7 +676,7 @@ def _donor_items(donor: Optional[str]) -> List[Tuple[Any, str]]:
     out: List[Tuple[Any, str]] = []
     try:
         m = _Merger(text, {})
-        root = yaml.compose(m.text, Loader=yaml.SafeLoader)
+        root = m.compose()
     except Exception:  # noqa: BLE001 - not YAML: no donor
         return []
 
@@ -661,13 +694,13 @@ def _donor_items(donor: Optional[str]) -> List[Tuple[Any, str]]:
                 walk(it)
             if n.flow_style:
                 return
-            for it in n.value:
-                dash = m._dash(it)
-                if dash is None or not m._owns_line(dash):
+            for idx in range(len(n.value)):
+                dash = m._dash_of(n, idx)
+                if dash is None or not m._owns_line(dash) or m._alias_marks(n, idx) is not None:
                     continue
                 col = m._col(dash)
                 first = m._lead_start(m._line(dash), col)
-                last = m._trail_end(m._last_line(it), col)
+                last = m._trail_end(m._item_last(n, idx), col)
                 lines = m.lines[first:last + 1]
                 if any(ln.strip() and m._indent_of(ln) < col for ln in lines):
                     continue
@@ -683,9 +716,15 @@ def _donor_items(donor: Optional[str]) -> List[Tuple[Any, str]]:
     return out
 
 
+def _splice(text: str, edits: Sequence[Tuple[int, int, int, int, str]], offset: int = 0) -> str:
+    for start, _kind, _seq, end, s in sorted(edits, reverse=True):
+        text = text[:start - offset] + s + text[end - offset:]
+    return text
+
+
 class _Merger:
     def __init__(self, text: str, keys: Mapping[str, Tuple[str, ...]],
-                 donor: Optional[List[Tuple[Any, str]]] = None):
+                 donor: Optional[List[Tuple[Any, str]]] = None, expand: bool = False):
         if not text.endswith("\n"):
             text += "\n"
         self.text = text
@@ -699,14 +738,31 @@ class _Merger:
         self.indent = 2
         self.indentless = True
         self.donor = donor or []
-        # node id -> the new value it is merged to: an alias is the anchored node again (shared anchor, or an
-        # enclosing one for self-referencing data); it is edited once, and only while all its uses agree
+        # node id -> the value its text reads in the new text (``_KEEP``: unchanged), set when the merge reaches its
+        # defining (non-alias) occurrence, in the order of the new text. An alias use keeps its ``*name`` only when
+        # the anchor is defined before it, not lost and reads the value of the use; otherwise the alias token is
+        # replaced by the value (sme-sim-common#40). ``expand``: replace every alias use (retry).
         self.merged: Dict[int, Any] = {}
+        self.expand = expand
+        self.lost: set = set()  # anchored nodes whose ``&name`` was cut or rewritten
+        self.olds: Dict[int, Any] = {}
+        self.alias_marks: Dict[Tuple[int, int], Tuple[int, int]] = {}
+        self.anchor_marks: Dict[int, int] = {}
+        self.root: Optional[Node] = None
 
     # ---- driver
 
+    def compose(self) -> Node:
+        loader = _Composer(self.text)
+        try:
+            self.root = loader.get_single_node()
+        finally:
+            loader.dispose()
+        self.alias_marks, self.anchor_marks = loader.alias_marks, loader.anchor_marks
+        return self.root
+
     def run(self, old: dict, new: dict) -> str:
-        root = yaml.compose(self.text, Loader=yaml.SafeLoader)
+        root = self.compose()
         if not isinstance(root, MappingNode) or root.flow_style:
             raise _Fallback()
         self._detect_style(root)
@@ -714,10 +770,7 @@ class _Merger:
         return self._apply()
 
     def _apply(self) -> str:
-        out = self.text
-        for start, _kind, _seq, end, s in sorted(self.edits, reverse=True):
-            out = out[:start] + s + out[end:]
-        return out
+        return _splice(self.text, self.edits)
 
     # ---- style
 
@@ -738,7 +791,7 @@ class _Merger:
                         if d > 0:
                             indents[d] = indents.get(d, 0) + 1
                     if not n.flow_style and isinstance(v, SequenceNode) and not v.flow_style and v.value:
-                        dash = self._dash(v.value[0])
+                        dash = self._dash_of(v, 0)
                         if dash is not None:
                             seq_votes[0 if self._col(dash) == k.start_mark.column else 1] += 1
                     walk(v)
@@ -804,12 +857,39 @@ class _Merger:
     def _owns_line(self, idx: int) -> bool:
         return self.text[self.starts[self._line(idx)]:idx].strip() == ""
 
-    def _dash(self, item: Node) -> Optional[int]:
-        """Index of the ``-`` of a block sequence item."""
-        j = item.start_mark.index - 1
+    def _alias_marks(self, parent: Node, ix: Any) -> Optional[Tuple[int, int]]:
+        """``(start, end)`` of the alias token when the child ``ix`` (item index or key node) of ``parent`` is
+        written as an alias (``*name``), else ``None``."""
+        return self.alias_marks.get((id(parent), ix if isinstance(ix, int) else id(ix)))
+
+    def _body(self, node: Node) -> int:
+        """Start of the text of ``node`` after its anchor (``&name``), which an in-place edit keeps."""
+        i, end = node.start_mark.index, node.end_mark.index
+        if self.text[i:i + 1] == "&":
+            while i < end and self.text[i] not in " \t\n":
+                i += 1
+            while i < end and self.text[i] in " \t":
+                i += 1
+        return i
+
+    def _dash_before(self, idx: int) -> Optional[int]:
+        j = idx - 1
         while j >= 0 and self.text[j] in " \t\n":
             j -= 1
         return j if j >= 0 and self.text[j] == "-" else None
+
+    def _dash_of(self, seq: SequenceNode, i: int) -> Optional[int]:
+        """Index of the ``-`` of item ``i`` of a block sequence (also when the item is an alias)."""
+        m = self._alias_marks(seq, i)
+        return self._dash_before(m[0] if m else seq.value[i].start_mark.index)
+
+    def _item_last(self, seq: SequenceNode, i: int) -> int:
+        m = self._alias_marks(seq, i)
+        return self._line(m[1]) if m else self._last_line(seq.value[i])
+
+    def _entry_last(self, node: MappingNode, k: Node, v: Node) -> int:
+        m = self._alias_marks(node, k)
+        return max(k.start_mark.line, self._line(m[1]) if m else self._last_line(v))
 
     def _last_line(self, node: Node) -> int:
         if isinstance(node, ScalarNode) or node.flow_style or not node.value:
@@ -818,13 +898,8 @@ class _Merger:
             return max(line, node.start_mark.line)
         if isinstance(node, MappingNode):
             k, v = node.value[-1]
-            if v.start_mark.index < k.end_mark.index:  # an alias (``key: *name``): the anchored node is elsewhere
-                return k.start_mark.line
-            return max(k.start_mark.line, self._last_line(v))
-        if node.value[-1].start_mark.index < node.start_mark.index:  # last item is an alias: end of the sequence
-            m = node.end_mark
-            return max(m.line if m.column > 0 else m.line - 1, node.start_mark.line)
-        return self._last_line(node.value[-1])
+            return self._entry_last(node, k, v)
+        return self._item_last(node, len(node.value) - 1)
 
     @staticmethod
     def _indent_of(line: str) -> int:
@@ -847,7 +922,13 @@ class _Merger:
 
     # ---- edits
 
-    def _edit(self, start: int, end: int, s: str) -> None:
+    def _edit(self, start: int, end: int, s: str, keep: bool = False) -> None:
+        """Replace ``text[start:end]`` by ``s``. An anchor (``&name``) in the replaced text is lost (its aliases are
+        then written out), unless ``keep``: the text is moved, not removed."""
+        if end > start and not keep:
+            for nid, at in self.anchor_marks.items():
+                if start <= at < end:
+                    self.lost.add(nid)
         self.edits.append((start, 0 if start == end else 1, len(self.edits), end, s))
 
     def _indented(self, block: str, col: int, first: bool) -> str:
@@ -855,55 +936,93 @@ class _Merger:
         lines = block.splitlines(keepends=True)
         return "".join((pad if (i or first) and ln.strip() else "") + ln for i, ln in enumerate(lines))
 
-    # ---- contexts: how to rewrite a node as a whole
+    # ---- anchors and aliases (sme-sim-common#40)
 
-    def _alias_end(self, at: int) -> Optional[int]:
-        """End of the alias token (``*name``) that follows ``at`` (after ``:`` / ``-`` and blanks), else ``None``."""
-        while at < len(self.text) and self.text[at] in " \t:-":
-            at += 1
-        m = _ALIAS.match(self.text, at)
-        return m.end() if m else None
+    def _old(self, node: Node) -> Any:
+        """The data of ``node`` in the base text (constructed from a copy: constructing flattens merge keys)."""
+        if id(node) not in self.olds:
+            self.olds[id(node)] = yaml.SafeLoader("").construct_document(copy.deepcopy(node))
+        return self.olds[id(node)]
+
+    def _reads(self, node: Node, old: Any) -> Any:
+        """What an alias of ``node`` reads in the new text (``old``: its data in the base), ``_MISSING`` when it
+        cannot stay an alias: the anchor is not defined before it in the new text, or was cut / rewritten."""
+        x = id(node)
+        if self.expand or x not in self.merged or x in self.lost:
+            return _MISSING
+        t = self.merged[x]
+        return old if t is _KEEP else t
+
+    def _alias_ctx(self, parent: Node, ix: Any, start: int, end: int) -> Callable[[Any], None]:
+        """Replace the alias token ``text[start:end]`` (child ``ix`` of ``parent``) by a value."""
+        def replace(value: Any) -> None:
+            if parent.flow_style:
+                s = self._inline(value)
+                if s is None:
+                    raise _Fallback()
+                self._edit(start, end, s)
+            elif isinstance(parent, MappingNode):
+                col = ix.start_mark.column
+                block = self._block({_KEY_MARK: value}).rstrip("\n")
+                block = block.replace(_KEY_MARK, self.text[ix.start_mark.index:ix.end_mark.index], 1)
+                self._edit(ix.start_mark.index, end, self._indented(block, col, first=False))
+            else:
+                dash = self._dash_before(start)
+                if dash is None:
+                    raise _Fallback()
+                self._edit(dash, end, self._indented(self._block([value]).rstrip("\n"), self._col(dash), first=False))
+        return replace
+
+    def _walk_same(self, node: Node) -> None:
+        """``node`` (a defining occurrence) keeps its text: mark it and the nodes in it as defined, and write out
+        the aliases in it whose anchor will not read their (unchanged) value."""
+        if id(node) in self.merged:
+            return
+        self.merged[id(node)] = _KEEP
+        if isinstance(node, MappingNode):
+            kids: List[Tuple[Any, Node]] = [(k, v) for k, v in node.value]
+        elif isinstance(node, SequenceNode):
+            kids = list(enumerate(node.value))
+        else:
+            return
+        for ix, kid in kids:
+            marks = self._alias_marks(node, ix)
+            if marks is None:
+                self._walk_same(kid)
+                continue
+            old = self._old(kid)
+            t = self._reads(kid, old)
+            if t is _MISSING or not _eq(t, old):
+                self._alias_ctx(node, ix, *marks)(old)
+
+    # ---- contexts: how to rewrite a node as a whole
 
     def _entry_ctx(self, k: Node, v: Node) -> Callable[[Any], None]:
         def replace(value: Any) -> None:
             col = k.start_mark.column
-            if v.start_mark.index < k.end_mark.index:  # an alias: write the value in place of the ``*name`` token
-                end = self._alias_end(k.end_mark.index)
-                if end is None:
-                    raise _Fallback()
-                block = self._block({_KEY_MARK: value}).rstrip("\n")
-                block = block.replace(_KEY_MARK, self.text[k.start_mark.index:k.end_mark.index], 1)
-                self._edit(k.start_mark.index, end, self._indented(block, col, first=False))
-                return
             end_line = self._trail_end(self._last_line(v), col)
             block = self._block({_KEY_MARK: value})
             block = block.replace(_KEY_MARK, self.text[k.start_mark.index:k.end_mark.index], 1)
             self._edit(k.start_mark.index, self.starts[end_line + 1], self._indented(block, col, first=False))
         return replace
 
-    def _item_ctx(self, item: Node) -> Optional[Callable[[Any], None]]:
-        dash = self._dash(item)
+    def _item_ctx(self, seq: SequenceNode, i: int) -> Optional[Callable[[Any], None]]:
+        dash = self._dash_of(seq, i)
         if dash is None:
             return None
 
         def replace(value: Any) -> None:
             col = self._col(dash)
-            if item.start_mark.index < dash:  # an alias: write the value in place of the ``*name`` token
-                end = self._alias_end(dash)
-                if end is None:
-                    raise _Fallback()
-                self._edit(dash, end, self._indented(self._block([value]).rstrip("\n"), col, first=False))
-                return
-            end_line = self._trail_end(self._last_line(item), col)
+            end_line = self._trail_end(self._item_last(seq, i), col)
             self._edit(dash, self.starts[end_line + 1], self._indented(self._block([value]), col, first=False))
         return replace
 
     def _flow_ctx(self, node: Node, parent_ctx: Optional[Callable[[Any], None]]) -> Callable[[Any], None]:
-        """Rewrite a flow collection in place (one line), else through ``parent_ctx``."""
+        """Rewrite a flow collection in place (one line, keeping its anchor), else through ``parent_ctx``."""
         def replace(value: Any) -> None:
             s = self._inline(value)
             if s is not None:
-                self._edit(node.start_mark.index, node.end_mark.index, s)
+                self._edit(self._body(node), node.end_mark.index, s)
             elif parent_ctx is not None:
                 parent_ctx(value)
             else:
@@ -913,24 +1032,23 @@ class _Merger:
     # ---- merge
 
     def _merge(self, node: Node, old: Any, new: Any, path: str, ctx: Optional[Callable[[Any], None]],
-               at: Optional[int] = None) -> None:
-        """Edit the text of ``node`` from ``old`` to ``new``. ``at``: where this use of the node is written (after
-        its key / dash); a node that starts before it is an alias (``*name``) of a node anchored earlier: it is never
-        edited through the alias. If the anchored node is (being) edited to the same value nothing is left to do;
-        otherwise the alias token is replaced by the value (``ctx``)."""
-        if _eq(old, new):
-            return
-        if at is not None and node.start_mark.index < at:
-            if _eq(self.merged.get(id(node), old), new):
+               use: Optional[Tuple[Node, Any]] = None) -> None:
+        """Edit the text of ``node`` from ``old`` to ``new``. ``use``: ``(parent, item index or key node)`` of this
+        occurrence. When it is an alias (``*name``) the anchored node is never edited through it: the alias stays
+        when the anchor reads ``new`` in the new text, else the alias token is replaced by ``new`` (the anchor stays
+        for its other uses, sme-sim-common#40)."""
+        if use is not None:
+            marks = self._alias_marks(*use)
+            if marks is not None:
+                t = self._reads(node, old)
+                if t is _MISSING or not _eq(t, new):
+                    self._alias_ctx(use[0], use[1], *marks)(new)
                 return
-            if ctx is None:
-                raise _Fallback()
-            ctx(new)
+        if _eq(old, new):
+            self._walk_same(node)
             return
         if id(node) in self.merged:
-            if _eq(self.merged[id(node)], new):
-                return  # the same anchored text, already being edited to this value
-            raise _Fallback()  # the uses of a shared anchor diverge: the text cannot express that in place
+            raise _Fallback()  # a node reached twice not through an alias: cannot happen with recorded aliases
         self.merged[id(node)] = new
 
         def rewrite(value: Any) -> None:
@@ -940,7 +1058,8 @@ class _Merger:
 
         if isinstance(node, MappingNode) and isinstance(old, dict) and isinstance(new, dict) and new:
             if node.flow_style:
-                pairs = self._map_pairs(node, old)
+                mp = self._map_pairs(node, old)
+                pairs = mp[0] if mp is not None else None
                 added = {key: val for key, val in new.items() if key not in old}
                 tail = self._inline(added)[1:-1] if added else ""
                 close = node.end_mark.index - 1
@@ -948,8 +1067,7 @@ class _Merger:
                         and self.text[close:close + 1] == "}"):
                     fctx = self._flow_ctx(node, ctx)
                     for key, k, v in pairs:
-                        self._merge(v, old[key], new[key], _join(path, key), self._scalar_or(v, fctx, new),
-                                    k.end_mark.index)
+                        self._merge(v, old[key], new[key], _join(path, key), self._scalar_or(v, fctx, new), (node, k))
                     if added:  # append before the closing brace: {a: 1} -> {a: 1, b: 2}
                         j = close
                         while j > node.start_mark.index + 1 and self.text[j - 1] in " \t":
@@ -965,10 +1083,8 @@ class _Merger:
             if node.flow_style:
                 fctx = self._flow_ctx(node, ctx)
                 if len(old) == len(new) == len(node.value) and _align(path, old, new, self.keys) == list(range(len(new))):
-                    prev = node.start_mark.index + 1
-                    for it, o, n in zip(node.value, old, new):
-                        self._merge(it, o, n, path + "[]", self._scalar_or(it, fctx, new), prev)
-                        prev = max(prev, it.end_mark.index)
+                    for i, (it, o, n) in enumerate(zip(node.value, old, new)):
+                        self._merge(it, o, n, path + "[]", self._scalar_or(it, fctx, new), (node, i))
                 else:
                     fctx(new)
                 return
@@ -978,8 +1094,8 @@ class _Merger:
         if isinstance(node, ScalarNode) and not isinstance(new, (dict, list)) and node.style not in ("|", ">"):
             s = self._inline(new, node.style)
             if s is not None:
-                start, end = node.start_mark.index, node.end_mark.index
-                if start == end and self.text[start - 1:start] in (":", "-"):
+                start, end = self._body(node), node.end_mark.index
+                if start == end and self.text[start - 1:start] not in ("", " ", "\t", "\n", "[", "{"):
                     s = " " + s
                 self._edit(start, end, s)
                 return
@@ -996,12 +1112,19 @@ class _Merger:
             fctx(whole)
         return replace
 
-    def _map_pairs(self, node: MappingNode, old: dict) -> Optional[List[Tuple[Any, Node, Node]]]:
+    def _map_pairs(self, node: MappingNode, old: dict, merge: bool = False
+                   ) -> Optional[Tuple[List[Tuple[Any, Node, Node]], Optional[Tuple[Node, Node]]]]:
+        """The explicit entries ``(key, key node, value node)`` of a mapping and, with ``merge``, its merge entry
+        (``<<: ...``, at most one); ``None`` when the entries cannot be matched to the keys of ``old``."""
         out = []
+        mrg: Optional[Tuple[Node, Node]] = None
         seen = set()
         for k, v in node.value:
             if k.tag == "tag:yaml.org,2002:merge":
-                return None
+                if not merge or mrg is not None:
+                    return None
+                mrg = (k, v)
+                continue
             try:
                 key = self.constructor.construct_object(k, deep=True)
                 hash(key)
@@ -1011,33 +1134,92 @@ class _Merger:
                 return None
             seen.add(key)
             out.append((key, k, v))
-        if len(out) != len(old):
+        if mrg is None and len(out) != len(old):
             return None
-        return out
+        return out, mrg
+
+    def _merge_source(self, node: MappingNode, mk: Node, mv: Node, new: dict, explicit: set
+                      ) -> Optional[Tuple[dict, Callable[[], None]]]:
+        """The keys a merge entry (``<<: *base``, ``<<: [*a, *b]``, ``<<: {...}``) gives the mapping in the new
+        text, and the action that writes it: the aliases stay when the anchors they read leave no key of ``new``
+        missing (values that differ become explicit entries); otherwise the source is written out as a flow
+        mapping of the inherited keys of ``new``. ``None``: neither is possible."""
+        whole = self._alias_marks(node, mk)
+        parts = ([(mv, i, it) for i, it in enumerate(mv.value)]
+                 if whole is None and isinstance(mv, SequenceNode) else [(node, mk, mv)])
+        src: Optional[dict] = {}
+        for parent, ix, n in reversed(parts):  # earlier sources win
+            if self._alias_marks(parent, ix) is not None:
+                t = self._reads(n, self._old(n))
+            else:
+                t = self._old(n) if isinstance(n, MappingNode) else _MISSING
+            if not isinstance(t, dict):
+                src = None
+                break
+            src.update(t)  # type: ignore[union-attr]
+        if src is not None and all(k in new for k in src):
+            def keep() -> None:
+                if whole is None and isinstance(mv, MappingNode):
+                    self._walk_same(mv)
+                elif whole is None:  # a list of sources, checked above
+                    self.merged.setdefault(id(mv), _KEEP)
+                    for _p, ix, n in parts:
+                        if self._alias_marks(mv, ix) is None:
+                            self._walk_same(n)
+            return src, keep
+        base = self._old(mv)
+        if isinstance(base, list):
+            folded: dict = {}
+            for d in reversed(base):
+                if not isinstance(d, dict):
+                    return None
+                folded.update(d)
+            base = folded
+        if not isinstance(base, dict):
+            return None
+        span = whole or ((self._body(mv), mv.end_mark.index) if mv.flow_style else None)
+        src = {k: new[k] for k in base if k in new and k not in explicit}
+        s = self._inline(src)
+        if span is None or s is None:
+            return None
+        start, end = span
+        return src, lambda: self._edit(start, end, s)
 
     def _merge_block_map(self, node: MappingNode, old: dict, new: dict, path: str) -> bool:
-        pairs = self._map_pairs(node, old)
-        if pairs is None:
+        mp = self._map_pairs(node, old, merge=True)
+        if mp is None:
             return False
-        col = pairs[0][1].start_mark.column
+        pairs, mrg = mp
+        col = node.value[0][0].start_mark.column
+        explicit = {key for key, _k, _v in pairs}
+        inherit: dict = {}
+        write_source: Optional[Callable[[], None]] = None
+        if mrg is not None:
+            src = self._merge_source(node, mrg[0], mrg[1], new, explicit)
+            if src is None:
+                return False
+            inherit, write_source = src
         cuts = []
-        for n, (key, k, v) in enumerate(pairs):
+        for key, k, v in pairs:
             if key not in new:
                 if not self._owns_line(k.start_mark.index):
                     return False
                 # comments above the first top-level key are the file header: they stay
-                first = k.start_mark.line if (n == 0 and not path) else self._lead_start(k.start_mark.line, col)
-                last = self._trail_end(self._last_line(v), col)
+                first = (k.start_mark.line if (k is node.value[0][0] and not path)
+                         else self._lead_start(k.start_mark.line, col))
+                last = self._trail_end(self._entry_last(node, k, v), col)
                 cuts.append((self.starts[first], self.starts[last + 1]))
         for start, end in cuts:
             self._edit(start, end, "")
+        if write_source is not None:
+            write_source()
         for key, k, v in pairs:
             if key in new:
-                self._merge(v, old[key], new[key], _join(path, key), self._entry_ctx(k, v), k.end_mark.index)
-        added = {key: val for key, val in new.items() if key not in old}
+                self._merge(v, old[key], new[key], _join(path, key), self._entry_ctx(k, v), (node, k))
+        added = {key: val for key, val in new.items()
+                 if key not in explicit and not (key in inherit and _eq(inherit[key], val))}
         if added:
-            _key, k, v = pairs[-1]
-            at = self.starts[self._trail_end(self._last_line(v), col) + 1]
+            at = self.starts[self._trail_end(self._last_line(node), col) + 1]
             self._edit(at, at, self._indented(self._block(added), col, first=True))
         return True
 
@@ -1045,42 +1227,38 @@ class _Merger:
         items = node.value
         if len(items) != len(old):
             return False
-        dashes = [self._dash(it) for it in items]
+        dashes = [self._dash_of(node, i) for i in range(len(items))]
         if any(d is None or not self._owns_line(d) for d in dashes):
             return False
         pairs = _align(path, old, new, self.keys, loose=True)
         # items on a longest increasing run stay where they are; the other matched items are moved: their text (with
         # its comment lines) is cut and inserted at the new place (sme-sim-common#33)
         stay = set(_lis([i for i in pairs if i is not None]))
+        moved = {i for i in pairs if i is not None and i not in stay}
         col = self._col(dashes[0])  # type: ignore[arg-type]
         item_path = path + "[]"
-        flow_items = all(isinstance(it, (MappingNode, SequenceNode)) and it.flow_style
-                         and it.start_mark.line == it.end_mark.line for it in items)
+        plain = [it for i, it in enumerate(items) if self._alias_marks(node, i) is None]
+        flow_items = bool(plain) and all(isinstance(it, (MappingNode, SequenceNode)) and it.flow_style
+                                         and it.start_mark.line == it.end_mark.line for it in plain)
 
         def first_of(i: int) -> int:
             return self.starts[self._lead_start(self._line(dashes[i]), col)]  # type: ignore[arg-type]
 
         def end_of(i: int) -> int:
-            return self.starts[self._trail_end(self._last_line(items[i]), col) + 1]
+            return self.starts[self._trail_end(self._item_last(node, i), col) + 1]
 
-        moved: Dict[int, str] = {}
-        for j, i in enumerate(pairs):
-            if i is not None and i not in stay:
-                frag = self._moved_item(items[i], col, old[i], new[j], path)
-                if frag is None:
-                    return False
-                moved[j] = frag
         for i in range(len(items)):
             if i not in stay:  # removed or moved
-                self._edit(first_of(i), end_of(i), "")
+                self._edit(first_of(i), end_of(i), "", keep=i in moved)
         at = first_of(0)
+        # in the order of the new text, so that an anchor is defined before the aliases that follow it
         for j, i in enumerate(pairs):
             if i in stay:
-                self._merge(items[i], old[i], new[j], item_path, self._item_ctx(items[i]), dashes[i])
+                self._merge(items[i], old[i], new[j], item_path, self._item_ctx(node, i), (node, i))
                 at = end_of(i)
                 continue
-            if j in moved:
-                self._edit(at, at, moved[j])
+            if i is not None:
+                self._edit(at, at, self._moved_item(node, i, first_of(i), end_of(i), old[i], new[j], item_path))
                 continue
             one = self._inline(new[j]) if flow_items and isinstance(new[j], (dict, list)) else None
             was = next((f for v, f in self.donor if _same(v, new[j])), None)
@@ -1092,34 +1270,14 @@ class _Merger:
                 self._edit(at, at, self._indented(self._block([new[j]]), col, first=True))
         return True
 
-    def _moved_item(self, item: Node, col: int, old: Any, new: Any, path: str) -> Optional[str]:
-        """Text of a block list item with its comment lines, merged from ``old`` to ``new``, ready to be inserted at
-        column ``col`` elsewhere in the same list (``None``: it cannot be moved as text)."""
-        dash = self._dash(item)
-        if dash is None:
-            return None
-        first = self._lead_start(self._line(dash), col)
-        last = self._trail_end(self._last_line(item), col)
-        lines = self.lines[first:last + 1]
-        if any(ln.strip() and self._indent_of(ln) < col for ln in lines):
-            return None
-        frag = "".join(ln[col:] if ln.strip() else ln for ln in lines)
-        if item.start_mark.index < dash:  # an alias item: its value replaces the ``*name`` token
-            end = self._alias_end(dash)
-            if end is None:
-                return None
-            at, stop = dash - self.starts[first] - col, end - self.starts[first] - col
-            value = self._indented(self._block([new]).rstrip("\n"), 0, first=True)
-            return self._indented(frag[:at] + value + frag[stop:], col, first=True)
-        if not _eq(old, new):
-            sub = _Merger(frag, self.keys, self.donor)
-            sub.indent, sub.indentless = self.indent, self.indentless
-            try:
-                root = yaml.compose(sub.text, Loader=yaml.SafeLoader)
-                if (not isinstance(root, SequenceNode) or root.flow_style or len(root.value) != 1
-                        or not sub._merge_block_seq(root, [old], [new], path)):
-                    return None
-                frag = sub._apply()
-            except _Fallback:
-                return None
-        return self._indented(frag, col, first=True)
+    def _moved_item(self, seq: SequenceNode, i: int, lo: int, hi: int, old: Any, new: Any, path: str) -> str:
+        """Text ``text[lo:hi]`` of block list item ``i`` with its comment lines, merged from ``old`` to ``new``, to
+        be inserted elsewhere in the same list: the item is merged like any other (an alias item stays ``*name``
+        or is written out) and its edits are applied to the moved text instead of the text in place."""
+        n0 = len(self.edits)
+        self._merge(seq.value[i], old, new, path, self._item_ctx(seq, i), (seq, i))
+        sub = self.edits[n0:]
+        del self.edits[n0:]
+        if any(not (lo <= start <= end <= hi) for start, _k, _s, end, _t in sub):
+            raise _Fallback()
+        return _splice(self.text[lo:hi], sub, lo)
