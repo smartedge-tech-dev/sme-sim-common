@@ -430,10 +430,16 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             await apply(cfg, None)
             return JSONResponse({"ok": True})
         await apply(cfg, text)
-        if text != before and text != getattr(engine, "saved_text", None) and _same_yaml(text, before):
-            mark = getattr(engine, "mark_dirty", None)
-            if mark is not None:  # comment / formatting-only edit: invisible to the parsed comparison
+        if text != before and _same_yaml(text, before):
+            # comment / formatting-only edit: invisible to the parsed comparison. mark_text_edited keeps saved_text,
+            # so putting the saved text back is clean again (#31); engines without it fall back to mark_dirty
+            mark = getattr(engine, "mark_text_edited", None)
+            if mark is not None:
                 mark()
+            elif text != getattr(engine, "saved_text", None):
+                mark = getattr(engine, "mark_dirty", None)
+                if mark is not None:
+                    mark()
         return JSONResponse({"ok": True})
 
     async def config_save(request: Request):  # SaveTracker calls engine.mark_saved() on success

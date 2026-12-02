@@ -209,11 +209,14 @@ class BaseEngine(abc.ABC):
         normalised through ``type(config).model_validate(...).model_dump()``, so a re-dump that only changes
         formatting or spells out defaults (masking, ``to_yaml`` of a device edit) is not dirty. Falls back to the
         raw YAML data when validation fails, and to text comparison when the YAML does not parse. Comment-only
-        edits are flagged by the caller with :meth:`mark_dirty` (``PUT /api/config`` does)."""
+        edits are flagged by the caller with :meth:`mark_text_edited` (``PUT /api/config`` does): from then on the
+        texts are compared as written until the next save (sme-sim-common#31)."""
         if self.saved_text is None:
             return True
         if self.config_text == self.saved_text:
             return False
+        if self.__dict__.get("_text_edited"):
+            return True
         a, b = self._normalized(self.config_text), self._normalized(self.saved_text)
         if a is _UNPARSABLE or b is _UNPARSABLE:
             return True
@@ -258,11 +261,19 @@ class BaseEngine(abc.ABC):
     def mark_saved(self) -> None:
         """The running ``config_text`` is now on disk (idempotent)."""
         self.saved_text = self.config_text
+        self._text_edited = False
         self._update_dirty()
 
     def mark_dirty(self) -> None:
         """Force the dirty state although the text was not edited (e.g. command line overrides at start)."""
         self.saved_text = None
+        self._update_dirty()
+
+    def mark_text_edited(self) -> None:
+        """The text was edited without changing the configuration (comments, formatting): until the next save,
+        ``dirty`` compares ``config_text`` with ``saved_text`` as written, so putting the saved text back makes
+        the config clean again (unlike :meth:`mark_dirty`, ``saved_text`` is kept; sme-sim-common#31)."""
+        self._text_edited = True
         self._update_dirty()
 
     def config_changed(self) -> None:

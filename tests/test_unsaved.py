@@ -190,3 +190,15 @@ def test_put_comment_only_is_dirty_then_save_clears(client):
     assert c.post("/api/config/save").status_code == 200
     assert c.get("/api/state").json()["dirty"] is False
     assert "# edited comment" in eng.config_path.read_text(encoding="utf-8")
+
+
+def test_put_comment_only_then_back_to_saved_text_is_clean(client):
+    # #31: a comment-only PUT must not drop saved_text; putting the saved text back makes the config clean again
+    c, eng = client
+    assert c.put("/api/config", content=YAML.replace("# site comment", "# edited comment")).status_code == 200
+    assert c.get("/api/state").json()["dirty"] is True
+    assert eng.saved_text == YAML
+    assert c.put("/api/config", content=YAML).status_code == 200
+    assert c.get("/api/state").json()["dirty"] is False
+    assert c.put("/api/config", content=YAML.replace("# site comment", "# again")).status_code == 200
+    assert c.get("/api/state").json()["dirty"] is True
