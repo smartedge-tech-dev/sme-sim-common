@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-02
+
 ### Added
 - Layout-preserving YAML write-back (#21). `sme_sim_common.yaml_merge.merge_yaml_text(base_text, new_data,
   keys=None, *, mask=None)` returns YAML for `new_data` in which only the nodes whose value changed are rewritten:
@@ -30,6 +32,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `BaseEngine.yaml_identity_keys` (class attribute, list path -> key / tuple of keys) and `BaseEngine.yaml_mask`;
   `BaseEngine.render_config_text(config, base=None)`.
 
+- Behavior editor limits per point (#20): `behavior_targets_hook` may return dicts next to plain point names.
+  `{"point": "coil1", "behavior_kinds": ["pulse", "expr", "follow"]}` limits the types
+  `PUT /api/devices/{device}/points/{point}/behavior` accepts (removing the behavior / `none` is always allowed;
+  other types are 400 naming the allowed ones) and the types `Shell.behaviorEditor` offers for that point.
+  `{"point": "ir1", "editable": false, "reason": "..."}` lists a point that exists but cannot take a behavior:
+  PUT answers 409 with the reason as `detail` (404 stays for unknown points), and the editor shows the reason as
+  an error toast instead of opening. With any dict item, `GET /api/devices/{device}/behavior-targets` also
+  answers `"targets": [{point, editable, behavior_kinds?, reason?}, ...]`. `Shell.behaviorEditor({..., kinds})`
+  limits the type list from the front end only. Opt-in: return dict items from `behavior_targets_hook`; hooks
+  returning plain names behave as before.
+
+- `sme_sim_common.config_errors`: located config text errors, one line per error
+  (`[<source>:]<line>: <path>: <message> (hint: ...)`) — `locate_errors`, `format_errors`, `ConfigError`,
+  `LocatedError` (`.text()`, `.to_row_error()`), `load_file_checked`, `config_put_error`, `error_hint`. List items
+  in paths are named by `name` / `id`, YAML / JSON line numbers, YAML / JSON syntax error line and column,
+  "did you mean" for unknown keys, a hint for unquoted ON / OFF read as booleans. Product-specific locating /
+  hints / extra checks come in through plain function parameters (`locate=`, `hints=`, `extra=`); `str(ConfigError)`
+  has no source prefix, `.text(source)` adds it (#23).
+- `make_base_app(config_errors={...})` and `run_validate(config_model=..., config_errors={...})` pass those hooks
+  through. `RowError.text()` is the single text rendering of a structured error (#23).
+
 ### Changed
 - Everywhere `config_text` is regenerated it is now merged into the current text instead of re-dumped:
   `BaseEngine.config_changed()`, `BaseEngine.reload(cfg)` without text, the device routes of `make_base_app`
@@ -42,6 +65,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `PUT /api/config` with a text that contains `engine.yaml_mask` reloads the parsed config without that text
   (`reload(cfg, None)`): the masked text never becomes `config_text`. Any other PUT text is still kept and saved as
   sent.
+- `PUT /api/config` and `PUT /api/devices/{device}/config`: a body that does not parse / validate answers 400 with
+  `detail` / `error` (still one string: the located lines joined with `"; "`) plus `errors` and `error_details`
+  (`{sheet: "config", message, path, line}`), so `Shell.importResult` can show them. A YAML syntax error of the
+  device config PUT now reads `line N: YAML syntax error: ...` instead of `invalid YAML: ...` (#23).
+- `<prog> validate` prints `<file>: invalid, N error(s)` followed by one `<file>:<line>: ...` line per config
+  error (exit code still 2) (#23).
+- `pydantic_errors(..., model=None, hints=None)` appends ` (hint: ...)` when a hint applies; Excel message texts
+  are otherwise unchanged (#23).
+
+### Fixed
+- `Shell.importResult`: "Copy all" now writes the section titles and a tab-separated Sheet / Row / Column / Message
+  table in the UI language instead of the English backend row labels; backend messages are copied verbatim (#19).
+- The token form (401 HTML page shown when `--token` / `SME_SIM_TOKEN` is set) is now localized: en / ja / zh,
+  chosen by `Accept-Language` (default en) (#19).
+- `Shell.logFilter`: the exported CSV file name time stamp (`<name>-yyyyMMddHHmmss.csv`) now uses local time instead
+  of UTC. The `time` column inside the CSV is unchanged and stays UTC ISO 8601 (`...Z`) (#19).
 
 ### Product integration
 - BaseEngine products (Modbus, OCPP, SerialHub): nothing is required. Register identity keys for lists whose items
@@ -52,6 +91,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   regenerated (`config_changed`, `reload(cfg)` without text) and set `yaml_identity_keys` on the engine for the
   common web routes.
 - Tests that asserted the old re-dump (defaults spelled out, comments dropped) need updating.
+- Config errors (#23): sme-modbus-sim drops the generic part of its `config_errors.py` and the `PUT /api/config`
+  route workaround, passing its message locator / protocol hints / partial checks as
+  `config_errors={"locate": ..., "hints": ..., "extra": ...}` to `make_base_app` and `run_validate`. sme-ocpp-sim
+  gets located lines and `error_details` for `validate` / `PUT /api/config` as is (pass `config_model=` to
+  `run_validate` for "did you mean"). sme-bacnet-sim: `run_validate` output becomes one located line per error, its
+  duplicate `_bad()` can go and `pydantic_errors(..., model=...)` replaces its `_pydantic_errors`.
 
 ## [1.4.1] - 2026-12-02
 
