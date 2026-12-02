@@ -403,3 +403,15 @@ def test_save_keeps_crlf_and_bom_of_the_file(tmp_path):
     new = tmp_path / "new.yaml"
     write_config_text(new, "a: 1\n")
     assert new.read_bytes() == b"a: 1\n"
+
+
+def test_donor_item_copied_as_written_only_when_equal():
+    """#28: a list item that comes back is copied from ``donor`` with its comments; a changed one is dumped."""
+    base = "devices:\n    - name: a\n      unit: 1\n"
+    donor = "devices:\n  # the b meter\n  - name: b  # note\n    unit: 2\n  - name: a\n    unit: 1\n"
+    out = merge_yaml_text(base, {"devices": [{"name": "b", "unit": 2}, {"name": "a", "unit": 1}]}, donor=donor)
+    assert out == "devices:\n    # the b meter\n    - name: b  # note\n      unit: 2\n    - name: a\n      unit: 1\n"
+    out = merge_yaml_text(base, {"devices": [{"name": "b", "unit": 3}, {"name": "a", "unit": 1}]}, donor=donor)
+    assert "note" not in out and yaml.safe_load(out)["devices"][0] == {"name": "b", "unit": 3}
+    assert merge_yaml_text(base, {"devices": [{"name": "a", "unit": 1}, {"name": "b", "unit": 2}]},
+                           donor="not: [yaml") .startswith("devices:")

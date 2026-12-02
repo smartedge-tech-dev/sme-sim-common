@@ -123,3 +123,43 @@ def test_product_owned_undo_route_wins():
     assert c.post("/api/undo/abc").json() == {"product": "abc"}
     assert c.delete("/api/devices/a").json() == {"ok": True}
     assert c.app.state.undo is None and c.app.state.features["undo"] is False
+
+
+COMMENTED = """# file header
+simulation:
+  running: true
+devices:
+  - name: a
+    unit: 1
+
+  # b: the meter in cabinet 2
+  - name: b   # trailing note
+    # inside b
+    unit: 2
+  - name: c
+    unit: 3
+"""
+
+
+def test_delete_undo_restores_the_device_text_with_comments():
+    """#28: delete + undo with nothing in between gives back the text from before the delete, byte for byte."""
+    eng = Engine(parse_text(COMMENTED, Config), config_text=COMMENTED)
+    c = TestClient(make_base_app(eng, manage_engine=False))
+    tok = c.delete("/api/devices/b").json()["undo"]
+    assert "cabinet 2" not in eng.config_text
+    assert c.post(f"/api/undo/{tok}").json()["ok"]
+    assert eng.config_text == COMMENTED and _names(eng) == ["a", "b", "c"]
+
+
+def test_delete_undo_after_other_edits_keeps_them_and_the_device_comments():
+    """#28: another device changed after the delete: b comes back at its place with its comments, c keeps its edit."""
+    eng = Engine(parse_text(COMMENTED, Config), config_text=COMMENTED)
+    c = TestClient(make_base_app(eng, manage_engine=False))
+    tok = c.delete("/api/devices/b").json()["undo"]
+    assert c.put("/api/devices/c/config", content="name: c\nunit: 7\n").status_code == 200
+    assert c.post(f"/api/undo/{tok}").json()["ok"]
+    assert _names(eng) == ["a", "b", "c"] and eng.config.devices[2].unit == 7
+    text = eng.config_text
+    for kept in ("# file header", "# b: the meter in cabinet 2", "# trailing note", "# inside b"):
+        assert kept in text
+    assert text.index("- name: a") < text.index("cabinet 2") < text.index("- name: b") < text.index("- name: c")

@@ -166,11 +166,13 @@ class BaseEngine(abc.ABC):
         are merged. The base implementation returns the plain :func:`~sme_sim_common.config.dump_yaml` text."""
         return dump_yaml(config)
 
-    def render_config_text(self, config: Any, base: Optional[str] = None) -> str:
+    def render_config_text(self, config: Any, base: Optional[str] = None, donor: Optional[str] = None) -> str:
         """New ``config_text`` for ``config`` when the text is regenerated (:meth:`config_changed`, :meth:`reload`
         without text, device edits and imports of the web layer): the config data merged into ``base`` (default the
         current ``config_text``) with :func:`~sme_sim_common.yaml_merge.merge_yaml_text`, so comments, key order,
-        quoting and flow style of unchanged nodes survive and defaults are not spelled out (sme-sim-common#21)."""
+        quoting and flow style of unchanged nodes survive and defaults are not spelled out (sme-sim-common#21).
+        ``donor``: an older text whose list items are copied as written when they come back (undo of a device
+        delete, sme-sim-common#28)."""
         if type(self).dump_config is not BaseEngine.dump_config:
             out = self.dump_config(config)
             if isinstance(out, str):
@@ -181,7 +183,7 @@ class BaseEngine(abc.ABC):
         if base is None:
             base = self.__dict__.get("config_text") or ""
         return merge_yaml_text(base, data, self.yaml_identity_keys, mask=self.yaml_mask,
-                               normalize=self.yaml_normalize)
+                               normalize=self.yaml_normalize, donor=donor)
 
     def _install(self, state: Any) -> None:
         self.state = state

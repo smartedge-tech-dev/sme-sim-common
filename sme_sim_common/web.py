@@ -371,16 +371,17 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             raise bad(400, f"expected {what}")
         return data
 
-    def regen_text(cfg) -> str:
+    def regen_text(cfg, donor: Optional[str] = None) -> str:
         """config_text for ``cfg`` keeping the layout of the current text (#21): the engine's own
         ``render_config_text`` when it has one (BaseEngine), else the set fields merged with the engine's
-        ``yaml_identity_keys`` / ``yaml_mask``."""
+        ``yaml_identity_keys`` / ``yaml_mask``. ``donor``: older text whose list items are copied as written when
+        they come back (#28, see :func:`~sme_sim_common.yaml_merge.merge_yaml_text`)."""
         render = getattr(engine, "render_config_text", None)
         if callable(render):
-            return render(cfg)
+            return render(cfg, donor=donor) if donor is not None and _accepts_kw(render, "donor") else render(cfg)
         return merge_yaml_text(engine.config_text, config_data(cfg), getattr(engine, "yaml_identity_keys", None),
                                mask=getattr(engine, "yaml_mask", None),
-                               normalize=getattr(engine, "yaml_normalize", None))
+                               normalize=getattr(engine, "yaml_normalize", None), donor=donor)
 
     async def apply(cfg, text: Optional[str] = None) -> None:
         try:
@@ -682,7 +683,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                     raise text_error(e, text, item_model) from None
                 raise bad(400, e) from None
 
-        async def apply_devices(items: list) -> None:
+        async def apply_devices(items: list, donor: Optional[str] = None) -> None:
             # set fields only; config_data keeps nested models edited in place (#17: set_running changes
             # config.simulation without marking the parent's field as set, pause / time_scale must survive)
             data = dict(config_data(engine.config))
@@ -691,7 +692,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                 cfg = model_cls.model_validate(data)
             except ValueError as e:
                 raise bad(400, e) from None
-            await apply(cfg, regen_text(cfg))
+            await apply(cfg, regen_text(cfg, donor))
 
         async def device_create(request: Request):
             body = await json_object(request, "a device object")
@@ -744,17 +745,32 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             state = None
             if store is not None and device_capture_hook is not None:
                 state = await _call(device_capture_hook, engine, key)
+            before = engine.config_text  # #28: the device as written (comments) for the undo
             del items[i]
             await apply_devices(items)
             engine.log_event("config", f"device {device} deleted")
             out = {"ok": True}
             if store is not None:
+                after = engine.config_text
+
                 async def undo_delete() -> dict:
                     if any(device_key_of(d) == key for d in device_items()):
                         raise UndoConflict(f"device {key!r} already exists")
-                    now = [dump_item(d) for d in device_items()]
-                    now.insert(min(i, len(now)), gone)  # back at its old list position
-                    await apply_devices(now)
+                    restored = None
+                    if engine.config_text == after:  # nothing else changed: the text from before the delete
+                        try:
+                            restored = parse_text(before, model_cls)
+                        except Exception:  # noqa: BLE001 - fall back to re-inserting the device
+                            restored = None
+                    if restored is not None:
+                        clock = (engine.running, engine.time_scale) if hasattr(engine, "set_running") else None
+                        await apply(restored, before)
+                        if clock is not None and (engine.running, engine.time_scale) != clock:
+                            engine.set_running(*clock)  # #17: keep run / pause / scale
+                    else:  # other edits since: re-insert it, copying its old lines when the data is unchanged
+                        now = [dump_item(d) for d in device_items()]
+                        now.insert(min(i, len(now)), gone)  # back at its old list position
+                        await apply_devices(now, donor=before)
                     engine.log_event("config", f"device {device} restored")
                     if device_restore_hook is None:
                         return {"runtime_restored": False}

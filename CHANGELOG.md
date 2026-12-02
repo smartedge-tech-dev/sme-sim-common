@@ -6,6 +6,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- `merge_yaml_text(..., donor=text)` and `BaseEngine.render_config_text(..., donor=text)`: a list item that is
+  inserted and equals an item of a block list of the older `donor` text is copied from there as written, with its
+  comment lines, instead of being dumped.
+
+### Fixed
+- Undo of a device delete lost the comments of that device (#28). With nothing changed since the delete, the undo
+  now restores the configuration text from before the delete byte for byte (as the import undo does); after other
+  edits the device is re-inserted at its old position from its old lines (`donor`), and the other edits are kept.
+  A product that overrides `render_config_text` without a `donor` parameter keeps working (it is only passed when
+  accepted); its re-inserted device is then dumped as before.
+
 ## [1.5.1] - 2026-12-02
 
 ### Added

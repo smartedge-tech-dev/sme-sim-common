@@ -117,7 +117,8 @@ def _plain(py: Any, js: Any) -> Any:
 
 
 def merge_yaml_text(base_text: Optional[str], new_data: Any, keys: Optional[IdentityKeys] = None, *,
-                    mask: Optional[str] = None, normalize: Optional[Callable[[Any], Any]] = None) -> str:
+                    mask: Optional[str] = None, normalize: Optional[Callable[[Any], Any]] = None,
+                    donor: Optional[str] = None) -> str:
     """Return YAML text for ``new_data`` that keeps the layout of ``base_text`` wherever the data did not change.
 
     ``base_text`` is the product's current config text (``engine.config_text``: what the user last loaded, PUT or
@@ -134,6 +135,10 @@ def merge_yaml_text(base_text: Optional[str], new_data: Any, keys: Optional[Iden
     keeps the text as written even if the raw data differs (``60`` in the file, ``"60"`` after a coercing
     validator; defaults spelled out by a ``model_dump()`` rebuild are not added), and only paths that really changed
     take the raw value of ``new_data``. If ``normalize`` raises, it is ignored.
+
+    ``donor``: an older text of the same config (e.g. from before a device was deleted). A list item that is
+    inserted and equals an item of a block list of ``donor`` is copied from there as written, with its comment
+    lines, instead of being dumped (undo of a delete, sme-sim-common#28). Unusable donors are ignored.
 
     Guarantee: ``yaml.safe_load(result) == new_data`` (after mask resolution; with ``normalize``, the written data
     is the blend described above, which normalizes like ``new_data``). Without a usable base (empty, JSON,
@@ -174,7 +179,7 @@ def merge_yaml_text(base_text: Optional[str], new_data: Any, keys: Optional[Iden
         if old == eff:
             return base_text or ""
         try:
-            out = _Merger(text, ks).run(old, eff)
+            out = _Merger(text, ks, _donor_items(donor)).run(old, eff)
             if yaml.safe_load(out) != eff:
                 log.debug("in-place YAML merge did not round-trip; dumping the whole document")
                 out = None
@@ -300,8 +305,53 @@ def _same(a: Any, b: Any) -> bool:
 # ---------------------------------------------------------------------------------------------------- text merge
 
 
+def _donor_items(donor: Optional[str]) -> List[Tuple[Any, str]]:
+    """``(value, text)`` of every block list item of ``donor`` that owns its lines; ``text`` is the item with its
+    leading / trailing comment lines, shifted so that its ``-`` is at column 0."""
+    if not donor:
+        return []
+    text = donor.lstrip("﻿").replace("\r\n", "\n")
+    out: List[Tuple[Any, str]] = []
+    try:
+        m = _Merger(text, {})
+        root = yaml.compose(m.text, Loader=yaml.SafeLoader)
+    except Exception:  # noqa: BLE001 - not YAML: no donor
+        return []
+
+    def walk(n: Optional[Node]) -> None:
+        if isinstance(n, MappingNode):
+            for _k, v in n.value:
+                walk(v)
+        elif isinstance(n, SequenceNode):
+            for it in n.value:
+                walk(it)
+            if n.flow_style:
+                return
+            for it in n.value:
+                dash = m._dash(it)
+                if dash is None or not m._owns_line(dash):
+                    continue
+                col = m._col(dash)
+                first = m._lead_start(m._line(dash), col)
+                last = m._trail_end(m._last_line(it), col)
+                lines = m.lines[first:last + 1]
+                if any(ln.strip() and m._indent_of(ln) < col for ln in lines):
+                    continue
+                frag = "".join(ln[col:] if ln.strip() else ln for ln in lines)
+                try:
+                    val = yaml.safe_load(frag)
+                except yaml.YAMLError:
+                    continue
+                if isinstance(val, list) and len(val) == 1:
+                    out.append((val[0], frag))
+
+    walk(root)
+    return out
+
+
 class _Merger:
-    def __init__(self, text: str, keys: Mapping[str, Tuple[str, ...]]):
+    def __init__(self, text: str, keys: Mapping[str, Tuple[str, ...]],
+                 donor: Optional[List[Tuple[Any, str]]] = None):
         if not text.endswith("\n"):
             text += "\n"
         self.text = text
@@ -314,6 +364,7 @@ class _Merger:
         self.constructor = yaml.SafeLoader("")
         self.indent = 2
         self.indentless = True
+        self.donor = donor or []
 
     # ---- driver
 
@@ -629,7 +680,10 @@ class _Merger:
                 continue
             at = end_of(prev) if prev is not None else self.starts[self._lead_start(self._line(dashes[0]), col)]  # type: ignore[arg-type]
             one = self._inline(new[j]) if flow_items and isinstance(new[j], (dict, list)) else None
-            if one is not None:  # siblings are one-line flow collections: write the new item the same way
+            was = next((f for v, f in self.donor if _same(v, new[j])), None)
+            if was is not None and not flow_items:  # #28: the item as it was written before (undo of a delete)
+                self._edit(at, at, self._indented(was, col, first=True))
+            elif one is not None:  # siblings are one-line flow collections: write the new item the same way
                 self._edit(at, at, " " * col + "- " + one + "\n")
             else:
                 self._edit(at, at, self._indented(self._block([new[j]]), col, first=True))
