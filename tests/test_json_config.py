@@ -141,3 +141,23 @@ def test_engine_reload_with_yaml_text_for_a_json_file_keeps_json(client):
     with pytest.raises(ValueError):
         asyncio.run(eng.reload(parse_text(NEW_YAML, Config), "devices: []\nx: .nan\n"))
     assert eng.config_text == JSON_TEXT and eng.config.devices[0].name == "a"
+
+
+def test_restored_json_item_keeps_the_donor_key_order():
+    # #57: data in model field order; the item restored from the donor is written in its original key order
+    import json as _json
+
+    from sme_sim_common.yaml_merge import merge_yaml_text
+
+    orig = _json.dumps({"devices": [{"name": "J1", "device_id": 1001, "description": "first"},
+                                    {"name": "J2", "device_id": 1002, "description": "second"}]}, indent=2) + "\n"
+    base = _json.dumps({"devices": [{"name": "J2", "device_id": 1002, "description": "second"},
+                                    {"device_id": 1003, "name": "J3"}]}, indent=2) + "\n"
+    data = _json.loads(base)
+    data["devices"].insert(0, {"device_id": 1001, "name": "J1", "description": "first", "extra": 1})
+    out = merge_yaml_text(base, data, {"devices": "device_id"}, donor=orig)
+    assert [list(d) for d in _json.loads(out)["devices"]] == [
+        ["name", "device_id", "description", "extra"], ["name", "device_id", "description"], ["device_id", "name"]]
+    # without a donor the product order is used, as before
+    out = merge_yaml_text(base, data, {"devices": "device_id"})
+    assert list(_json.loads(out)["devices"][0]) == ["device_id", "name", "description", "extra"]

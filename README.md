@@ -230,7 +230,9 @@ hints cover unknown keys ("did you mean 'datatype:'?") and unquoted `ON` / `OFF`
   (the `error_details` item shape of the Excel import).
 - `ConfigError(errors)`: `str()` is one line per error without a source; `.text(source)` prefixes `<source>:`.
   `load_file_checked(path, model_cls, **kw)` is `load_file` raising it.
-- Product hooks are plain functions: `locate(message, data) -> loc` for model-level errors without a `loc`,
+- Product hooks are plain functions: `locate(message, data) -> loc` for model-level errors without a `loc`
+  (or `{"loc": loc, "message": text}` to also give the message shown there, e.g. without your own
+  `"D1/AV2: "` owner prefix that the path already says, #58; common only drops a single `"<owner>: "` itself),
   `hints(err, loc, message) -> str | None` (tried first), `extra(data) -> [message]` for further problems.
   Pass them as `make_base_app(..., config_errors={"locate": ..., "hints": ...})` and
   `run_validate(..., config_model=Model, config_errors={...})`.

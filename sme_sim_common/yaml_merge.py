@@ -210,7 +210,7 @@ def merge_yaml_text(base_text: Optional[str], new_data: Any, keys: Optional[Iden
     if json_base:  # #29: a JSON file stays JSON
         if old == eff:
             return base_text or ""
-        out = _dump_json(old, eff, text, ks)
+        out = _dump_json(old, eff, text, ks, donor=donor)
         if crlf:
             out = out.replace("\n", "\r\n")
         return ("﻿" if bom else "") + out
@@ -307,9 +307,18 @@ def _dump(data: Any) -> str:
     return yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
 
 
-def _dump_json(old: Any, new: Any, text: str, ids: Optional[Mapping[str, Tuple[str, ...]]] = None) -> str:
+def _dump_json(old: Any, new: Any, text: str, ids: Optional[Mapping[str, Tuple[str, ...]]] = None,
+               donor: Optional[str] = None) -> str:
     """``new`` as JSON in the style of the JSON ``text`` (whose data is ``old``): key order, indent, escaping and
-    final newline of ``text`` (sme-sim-common#29)."""
+    final newline of ``text`` (sme-sim-common#29). A list item not in ``old`` that aligns with an item of the
+    ``donor`` text takes that item's key order (#57)."""
+    dd = None
+    if donor:
+        d = donor.lstrip("﻿")
+        try:
+            dd = json.loads(d) if _is_json(d) else yaml.safe_load(d)
+        except Exception:  # noqa: BLE001 - unusable donor: no donor order
+            dd = None
     indent: Union[int, str, None] = None
     body = text.strip()
     if "\n" in body:
@@ -321,26 +330,35 @@ def _dump_json(old: Any, new: Any, text: str, ids: Optional[Mapping[str, Tuple[s
                 indent = "\t" if lead.startswith("\t") else len(lead)
                 break
     ascii_only = "\\u" in text and text.isascii()
-    out = json.dumps(_json_order(old, new, ids), indent=indent, ensure_ascii=ascii_only, default=_json_default)
+    out = json.dumps(_json_order(old, new, ids, donor=dd), indent=indent, ensure_ascii=ascii_only, default=_json_default)
     return out + "\n" if text.endswith("\n") else out
 
 
 def _json_order(old: Any, new: Any, ids: Optional[Mapping[str, Tuple[str, ...]]] = None,
-                path: str = "") -> Any:
+                path: str = "", donor: Any = None) -> Any:
     """``new`` with the dict keys of ``old`` first, in their order. List items are aligned like the text merge
     aligns them (:func:`_align` with the identity keys ``ids``), so that an item inserted or removed before another
-    does not hand it its neighbour's key order (sme-sim-common#52)."""
+    does not hand it its neighbour's key order (sme-sim-common#52). ``donor``: the data of an older text at the
+    same place; an item with no counterpart in ``old`` takes the key order of the donor item it aligns with, so a
+    restored item is written in its original key order, not the product data's (#57)."""
     if isinstance(new, dict):
-        o = old if isinstance(old, dict) else {}
+        d = donor if isinstance(donor, dict) else {}
+        o = old if isinstance(old, dict) else d
         keys = [k for k in o if k in new] + [k for k in new if k not in o]
-        return {k: _json_order(o.get(k), new[k], ids, _join(path, k)) for k in keys}
+        return {k: _json_order(o.get(k), new[k], ids, _join(path, k), d.get(k)) for k in keys}
     if isinstance(new, (list, tuple)):
         o = old if isinstance(old, list) else []
-        try:
-            pairs = _align(path, o, list(new), ids or {}, loose=True)
-        except Exception:  # noqa: BLE001 - by index, as before
-            pairs = [i if i < len(o) else None for i in range(len(new))]
-        return [_json_order(o[i] if i is not None else None, v, ids, path + "[]") for i, v in zip(pairs, new)]
+        dl = donor if isinstance(donor, list) else []
+
+        def align(src: list) -> list:
+            try:
+                return _align(path, src, list(new), ids or {}, loose=True)
+            except Exception:  # noqa: BLE001 - by index, as before
+                return [i if i < len(src) else None for i in range(len(new))]
+        pairs = align(o)
+        dpairs = align(dl) if dl else [None] * len(new)
+        return [_json_order(o[i] if i is not None else None, v, ids, path + "[]",
+                            dl[di] if di is not None else None) for i, di, v in zip(pairs, dpairs, new)]
     return new
 
 
