@@ -236,7 +236,7 @@ def test_masked_put_reloads_from_model(tmp_path):
 def test_fallbacks_dump_plain_yaml():
     new = {"a": 1, "b": [1, 2]}
     plain = yaml.safe_dump(new, allow_unicode=True, sort_keys=False)
-    for base in (None, "", "   \n", '{"a": 0}', "a: [unclosed\n", "- just\n- a list\n"):
+    for base in (None, "", "   \n", "a: [unclosed\n", "- just\n- a list\n"):  # a JSON base stays JSON (#29)
         assert merge_yaml_text(base, new) == plain
 
 

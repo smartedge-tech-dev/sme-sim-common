@@ -141,9 +141,15 @@ def merge_yaml_text(base_text: Optional[str], new_data: Any, keys: Optional[Iden
     lines, instead of being dumped (undo of a delete, sme-sim-common#28). Unusable donors are ignored.
 
     Guarantee: ``yaml.safe_load(result) == new_data`` (after mask resolution; with ``normalize``, the written data
-    is the blend described above, which normalizes like ``new_data``). Without a usable base (empty, JSON,
-    not a mapping, unparsable) or when an in-place edit cannot be verified, the result is the plain
+    is the blend described above, which normalizes like ``new_data``). Without a usable base (empty, not a mapping,
+    unparsable) or when an in-place edit cannot be verified, the result is the plain
     :func:`~sme_sim_common.config.dump_yaml` of the data. Byte order mark and CRLF line ends of the base are kept.
+
+    JSON base (a ``.json`` config file, sme-sim-common#29): the result is JSON text again, so the file stays loadable
+    as JSON. It is returned unchanged when the data did not change; otherwise the data is serialized with the key
+    order of the base (new keys after the known ones), its indent (compact when the base is one line), its
+    ``\\uXXXX`` escaping of non-ASCII text and its final newline. Comments do not exist in JSON; there the guarantee
+    is ``json.loads(result) == new_data`` with dates / datetimes written as ISO strings.
     """
     if isinstance(new_data, BaseModel):
         new_data = config_data(new_data)
@@ -157,7 +163,10 @@ def merge_yaml_text(base_text: Optional[str], new_data: Any, keys: Optional[Iden
         text = text.replace("\r\n", "\n")
 
     old: Any = _MISSING
-    if text.strip() and not _is_json(text):
+    json_base = bool(text.strip()) and _is_json(text)
+    if json_base:
+        old = json.loads(text)
+    elif text.strip():
         try:
             old = yaml.safe_load(text)
         except yaml.YAMLError:
@@ -173,6 +182,14 @@ def merge_yaml_text(base_text: Optional[str], new_data: Any, keys: Optional[Iden
         else:
             blended = _blend(old, eff, on, nn, "", ks)
             eff = {} if blended is _MISSING else blended
+
+    if json_base:  # #29: a JSON file stays JSON
+        if old == eff:
+            return base_text or ""
+        out = _dump_json(old, eff, text)
+        if crlf:
+            out = out.replace("\n", "\r\n")
+        return ("﻿" if bom else "") + out
 
     out: Optional[str] = None
     if isinstance(old, dict) and isinstance(eff, dict) and eff:
@@ -197,6 +214,42 @@ def merge_yaml_text(base_text: Optional[str], new_data: Any, keys: Optional[Iden
 
 def _dump(data: Any) -> str:
     return yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
+
+
+def _dump_json(old: Any, new: Any, text: str) -> str:
+    """``new`` as JSON in the style of the JSON ``text`` (whose data is ``old``): key order, indent, escaping and
+    final newline of ``text`` (sme-sim-common#29)."""
+    indent: Union[int, str, None] = None
+    body = text.strip()
+    if "\n" in body:
+        indent = 2
+        for line in body.split("\n")[1:]:
+            stripped = line.lstrip(" \t")
+            if stripped and len(stripped) < len(line):
+                lead = line[:len(line) - len(stripped)]
+                indent = "\t" if lead.startswith("\t") else len(lead)
+                break
+    ascii_only = "\\u" in text and text.isascii()
+    out = json.dumps(_json_order(old, new), indent=indent, ensure_ascii=ascii_only, default=_json_default)
+    return out + "\n" if text.endswith("\n") else out
+
+
+def _json_order(old: Any, new: Any) -> Any:
+    """``new`` with the dict keys of ``old`` first, in their order (lists aligned by index)."""
+    if isinstance(new, dict):
+        o = old if isinstance(old, dict) else {}
+        keys = [k for k in o if k in new] + [k for k in new if k not in o]
+        return {k: _json_order(o.get(k), new[k]) for k in keys}
+    if isinstance(new, (list, tuple)):
+        o = old if isinstance(old, list) else []
+        return [_json_order(o[i] if i < len(o) else None, v) for i, v in enumerate(new)]
+    return new
+
+
+def _json_default(v: Any) -> Any:
+    if isinstance(v, (_dt.date, _dt.datetime, _dt.time)):
+        return v.isoformat()
+    raise TypeError(f"{type(v).__name__} is not JSON serializable")
 
 
 def _is_json(text: str) -> bool:

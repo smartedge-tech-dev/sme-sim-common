@@ -118,14 +118,45 @@ def atomic_write_text(path: Union[str, Path], text: str, encoding: str = "utf-8"
         raise
 
 
+def _as_json_text(text: str) -> str:
+    """``text`` when it is JSON already, else its YAML data as indented JSON (``ValueError`` if impossible)."""
+    body = text[1:] if text.startswith("﻿") else text
+    try:
+        json.loads(body)
+        return text
+    except ValueError:
+        pass
+    try:
+        data = yaml.safe_load(body)
+    except yaml.YAMLError as e:
+        raise ValueError(f"the configuration is neither JSON nor YAML, cannot save it as JSON: {e}") from None
+
+    def iso(v: Any) -> Any:
+        if hasattr(v, "isoformat"):
+            return v.isoformat()
+        raise TypeError(f"{type(v).__name__} is not JSON serializable")
+
+    try:
+        out = json.dumps(data if data is not None else {}, indent=2, ensure_ascii=False, default=iso)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"the configuration cannot be saved as JSON: {e}") from None
+    return out + "\n"
+
+
 def write_config_text(path: Union[str, Path], text: str, encoding: str = "utf-8") -> None:
     """Write a config text atomically keeping the line ends and byte order mark of the file it replaces.
 
     Config texts live in memory with LF line ends (files are read with universal newlines), so writing them back
     as is turns a CRLF file into an LF one and shows the whole file as changed. When ``path`` exists and uses CRLF
     (its first line end is CRLF), LF is written as CRLF; when it starts with a UTF-8 BOM, the BOM is kept. A new
-    file, or a text that already has CRLF / a BOM, is written as given."""
+    file, or a text that already has CRLF / a BOM, is written as given.
+
+    A ``.json`` path is read back as JSON (:func:`load_file`), so a text that is not JSON (YAML put by the user,
+    a product rendering YAML) is converted to indented JSON first, comments lost; ``ValueError`` when it cannot be
+    (sme-sim-common#29)."""
     p = Path(path)
+    if p.suffix.lower() == ".json":
+        text = _as_json_text(text)
     try:
         with open(p, "rb") as f:
             head = f.read(65536)

@@ -184,6 +184,8 @@ class BaseEngine(abc.ABC):
             data = config_data(config)
         if base is None:
             base = self.__dict__.get("config_text") or ""
+        if not base.strip() and self.config_path is not None and self.config_path.suffix.lower() == ".json":
+            base = "{}\n"  # #29: no text yet for a .json file: render JSON, not YAML
         data = self._clock_as_written(data, base)
         return merge_yaml_text(base, data, self.yaml_identity_keys, mask=self.yaml_mask,
                                normalize=self.yaml_normalize, donor=donor)

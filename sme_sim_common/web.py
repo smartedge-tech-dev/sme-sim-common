@@ -450,6 +450,8 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             write_config_text(save_path, engine.config_text)
         except OSError as e:
             raise bad(400, f"cannot write {save_path}: {e.strerror or e}") from None
+        except ValueError as e:  # #29: a .json file whose text cannot be written as JSON
+            raise bad(400, f"cannot save {save_path}: {e}") from None
         engine.log_event("config", f"configuration saved to {save_path}")
         return JSONResponse({"ok": True, "path": str(save_path)})
 
