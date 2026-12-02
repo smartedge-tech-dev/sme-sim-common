@@ -11,7 +11,7 @@ import contextlib
 from pathlib import Path
 from typing import Any, List, Optional, Union
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from starlette.exceptions import HTTPException
 from starlette.staticfiles import StaticFiles
 
@@ -536,7 +536,11 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                         restored = parse_text(before, model_cls)
                     except Exception as e:  # noqa: BLE001
                         raise bad(400, f"the previous configuration cannot be parsed: {e}") from None
+                    clock = (engine.running, engine.time_scale) if hasattr(engine, "set_running") else None
                     await apply(restored, before)
+                    if clock is not None and (engine.running, engine.time_scale) != clock:
+                        # #17: the restored text sets the clock back to its file values; keep run / pause / scale
+                        engine.set_running(*clock)
                     engine.log_event("config", "import undone")
                     return {"runtime_restored": False}
 
@@ -642,6 +646,13 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
 
         async def apply_devices(items: list) -> None:
             data = engine.config.model_dump(mode="json", exclude_unset=True, exclude_none=True)
+            # #17: set_running edits config.simulation in place, so the parent's fields_set lacks "simulation" and
+            # exclude_unset drops the block when the file had none; put it back so pause / time_scale survive.
+            sim = getattr(engine.config, "simulation", None)
+            if isinstance(sim, BaseModel):
+                sim_data = sim.model_dump(mode="json", exclude_unset=True, exclude_none=True)
+                if sim_data:
+                    data["simulation"] = {**data.get("simulation", {}), **sim_data}
             data[devices_attr] = items
             try:
                 cfg = model_cls.model_validate(data)
