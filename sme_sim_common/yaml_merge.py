@@ -13,9 +13,11 @@ everything else stay byte for byte.
 * List items are aligned by identity: a key (or a tuple of keys) registered for the list's path, else ``name`` or
   ``id`` when every item has a unique one, else by index when the lengths match, else the list is replaced.
 * New content is dumped with PyYAML using the file's indentation (mapping indent, indented / indentless lists).
-* The result is checked: ``yaml.safe_load(result) == new data`` (after mask resolution). If not, or the base text is
-  empty / JSON / not a YAML mapping / does not parse, the plain :func:`sme_sim_common.config.dump_yaml` output of the
-  new data is returned instead (comments are then lost).
+* Values are compared type-aware (:func:`_eq`): ``1``, ``1.0`` and ``True`` are different values, so a change of
+  type alone is written back (sme-sim-common#32).
+* The result is checked: ``yaml.safe_load(result) == new data`` (type-aware, after mask resolution). If not, or the
+  base text is empty / JSON / not a YAML mapping / does not parse, the plain
+  :func:`sme_sim_common.config.dump_yaml` output of the new data is returned instead (comments are then lost).
 """
 
 from __future__ import annotations
@@ -93,7 +95,7 @@ def _add_touched(m: BaseModel, data: dict) -> None:
                 default = field.get_default(call_default_factory=True)
             except Exception:  # noqa: BLE001 - a factory needing validated data, ...
                 default = _MISSING
-            if isinstance(default, BaseModel) and _model_data(default) == sub:
+            if isinstance(default, BaseModel) and _eq(_model_data(default), sub):
                 continue
             data[name] = sub
         elif isinstance(v, (list, tuple)) and isinstance(data.get(name), list) and len(v) == len(data[name]):
@@ -140,9 +142,10 @@ def merge_yaml_text(base_text: Optional[str], new_data: Any, keys: Optional[Iden
     inserted and equals an item of a block list of ``donor`` is copied from there as written, with its comment
     lines, instead of being dumped (undo of a delete, sme-sim-common#28). Unusable donors are ignored.
 
-    Guarantee: ``yaml.safe_load(result) == new_data`` (after mask resolution; with ``normalize``, the written data
-    is the blend described above, which normalizes like ``new_data``). Without a usable base (empty, not a mapping,
-    unparsable) or when an in-place edit cannot be verified, the result is the plain
+    Guarantee: ``yaml.safe_load(result) == new_data``, compared type-aware (``1`` / ``1.0`` / ``True`` differ; after
+    mask resolution; with ``normalize``, the written data is the blend described above, which normalizes like
+    ``new_data``). Without a usable base (empty, not a mapping, unparsable) or when an in-place edit cannot be
+    verified, the result is the plain
     :func:`~sme_sim_common.config.dump_yaml` of the data. Byte order mark and CRLF line ends of the base are kept.
 
     JSON base (a ``.json`` config file, sme-sim-common#29): the result is JSON text again, so the file stays loadable
@@ -193,11 +196,11 @@ def merge_yaml_text(base_text: Optional[str], new_data: Any, keys: Optional[Iden
 
     out: Optional[str] = None
     if isinstance(old, dict) and isinstance(eff, dict) and eff:
-        if old == eff:
+        if _eq(old, eff):
             return base_text or ""
         try:
             out = _Merger(text, ks, _donor_items(donor)).run(old, eff)
-            if yaml.safe_load(out) != eff:
+            if not _eq(yaml.safe_load(out), eff):
                 log.debug("in-place YAML merge did not round-trip; dumping the whole document")
                 out = None
         except _Fallback:
@@ -278,7 +281,7 @@ def _index(items: list, ks: Tuple[str, ...], strict: bool) -> Optional[dict]:
     out: dict = {}
     try:
         for i, it in enumerate(items):
-            ident = tuple(it.get(k) for k in ks)
+            ident = tuple((type(v), v) for v in (it.get(k) for k in ks))  # type-aware: 1 is not 1.0
             if ident in out:
                 return None
             out[ident] = i
@@ -351,8 +354,25 @@ def _blend(o: Any, n: Any, on: Any, nn: Any, path: str, keys: Mapping[str, Tuple
 
 
 def _same(a: Any, b: Any) -> bool:
-    return (a is _MISSING and b is _MISSING) or (a is not _MISSING and b is not _MISSING and type(a) is type(b)
-                                                 and a == b)
+    return (a is _MISSING and b is _MISSING) or (a is not _MISSING and b is not _MISSING and _eq(a, b))
+
+
+def _eq(a: Any, b: Any) -> bool:
+    """Deep equality that also compares types (sme-sim-common#32): ``1``, ``1.0`` and ``True`` differ, at any depth
+    (``==`` treats them as equal, so a change of type alone would not be written back). Mapping keys are compared
+    type-aware too; a NaN equals a NaN."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        if len(a) != len(b):
+            return False
+        bm = {(type(k), k): v for k, v in b.items()}
+        return all((type(k), k) in bm and _eq(v, bm[(type(k), k)]) for k, v in a.items())
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(_eq(x, y) for x, y in zip(a, b))
+    if isinstance(a, float) and a != a:
+        return b != b
+    return bool(a == b)
 
 
 # ---------------------------------------------------------------------------------------------------- text merge
@@ -495,7 +515,7 @@ class _Merger:
             if "\n" in s or not s:
                 continue
             try:
-                if yaml.safe_load(s) == value:
+                if _eq(yaml.safe_load(s), value):
                     return s
             except yaml.YAMLError:
                 continue
@@ -595,7 +615,7 @@ class _Merger:
     # ---- merge
 
     def _merge(self, node: Node, old: Any, new: Any, path: str, ctx: Optional[Callable[[Any], None]]) -> None:
-        if type(old) is type(new) and old == new:
+        if _eq(old, new):
             return
 
         def rewrite(value: Any) -> None:

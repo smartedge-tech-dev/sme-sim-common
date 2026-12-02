@@ -415,3 +415,28 @@ def test_donor_item_copied_as_written_only_when_equal():
     assert "note" not in out and yaml.safe_load(out)["devices"][0] == {"name": "b", "unit": 3}
     assert merge_yaml_text(base, {"devices": [{"name": "a", "unit": 1}, {"name": "b", "unit": 2}]},
                            donor="not: [yaml") .startswith("devices:")
+
+
+def _typed_eq(a, b):
+    from sme_sim_common.yaml_merge import _eq
+    return _eq(a, b)
+
+
+def test_type_changes_written_back():  # sme-sim-common#32
+    base = "# head\na: 1   # keep\nb: 2.0\nc: true\n"
+    for new in ({"a": 1.0, "b": 2.0, "c": True}, {"a": True, "b": 2.0, "c": True},
+                {"a": 1, "b": 2, "c": True}, {"a": 1, "b": 2.0, "c": 1}):
+        out = merge_yaml_text(base, new)
+        assert _typed_eq(yaml.safe_load(out), new), (new, out)
+        assert out.startswith("# head\na: ") and "# keep" in out
+    assert merge_yaml_text(base, {"a": 1.0, "b": 2.0, "c": True}) == "# head\na: 1.0   # keep\nb: 2.0\nc: true\n"
+
+
+def test_nested_type_changes_written_back():  # sme-sim-common#32
+    base = "x:\n  y: 1  # c1\n  z: [1, 2]\nl:\n  - v: 0  # c2\n"
+    new = {"x": {"y": 1.0, "z": [1, True]}, "l": [{"v": False}]}
+    out = merge_yaml_text(base, new)
+    assert _typed_eq(yaml.safe_load(out), new)
+    assert out == "x:\n  y: 1.0  # c1\n  z: [1, true]\nl:\n  - v: false  # c2\n"
+    # unchanged including types: the text is returned as is
+    assert merge_yaml_text(base, yaml.safe_load(base)) == base
