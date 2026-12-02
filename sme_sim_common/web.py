@@ -178,6 +178,28 @@ def _no_data(text: str) -> bool:
         return False
 
 
+def _import_location(detail: Any, found: Any) -> None:
+    """Put a product's location of an import error (#39, #55) into the :class:`~sme_sim_common.xlsx.RowError`
+    ``detail``. Accepted: ``None`` / falsy (nothing found), ``(row, column)``, ``(sheet, row, column)`` or a dict
+    with any of ``sheet`` / ``row`` / ``column`` (``col`` is taken for ``column``); ``None`` values are left out.
+    ``sheet`` replaces the uploaded file name (e.g. the Excel sheet the row is on); anything else is ignored."""
+    if not found:
+        return
+    if isinstance(found, dict):
+        loc = {"sheet": found.get("sheet"), "row": found.get("row"),
+               "column": found.get("column", found.get("col"))}
+    elif isinstance(found, (tuple, list)) and len(found) in (2, 3):
+        loc = dict(zip(("sheet", "row", "column")[3 - len(found):], found))
+    else:
+        return
+    if loc.get("sheet") is not None:
+        detail.sheet = str(loc["sheet"])
+    if loc.get("row") is not None:
+        detail.row = loc["row"]
+    if loc.get("column") is not None:
+        detail.column = loc["column"]
+
+
 def _accepts_kw(fn, name: str) -> bool:
     """Whether ``fn`` takes the keyword argument ``name`` (by name or through ``**kwargs``)."""
     import inspect
@@ -223,16 +245,20 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
     * ``xlsx`` (needs ``xlsx=XlsxSchema``): ``GET /api/config/xlsx``, ``GET /api/config/xlsx-template``,
       ``POST /api/config/import`` (multipart field ``file``). ``import_hooks`` maps file extensions
       (``".csv"``, ``".yaml"`` ...) to ``hook(engine, files: dict[filename, bytes]) -> (config | None, messages)``
-      or ``(config, messages, config_text)`` (sync or async); the extension of the first ``file`` part picks the
+      or ``(config, messages, config_text)`` or ``(config, messages, config_text | None, locate)`` (sync or async;
+      ``locate(located_error)`` locates an apply error of THIS import, #55, see below); the extension of the first ``file`` part picks the
       hook and every ``file`` part is passed. ``config`` ``None`` = ``messages`` are errors (400).
       Responses: success ``{"ok": true, "warnings": [str], "warning_details"?: [...]}`` (details only when
       there are warnings); failure 400 with ``errors: [str]`` and ``error_details: [{sheet, row?, column?,
       message, path?, line?}]`` (also when a hook raises; then ``detail`` stays the plain message text). Other files go
       to ``xlsx``. ``import_locate(filename, located_error)`` (optional) maps an error of an imported
       configuration that cannot be applied (a :class:`~sme_sim_common.config_errors.LocatedError` with ``path`` /
-      ``line``) to ``(row, column)`` of the uploaded file, or ``None``; it fills ``row`` / ``column`` of that
-      ``error_details`` item; without it the engine's ``locate_import_error`` method is used when it has one
-      (:meth:`~sme_sim_common.engine.BaseEngine.locate_import_error`). ``POST /api/config/import`` exists when ``xlsx`` is on or ``import_hooks`` is given. A request
+      ``line``) to ``(row, column)`` / ``(sheet, row, column)`` / ``{sheet?, row?, column?}`` of the uploaded
+      file, or ``None``; it fills those fields of that ``error_details`` item (``sheet`` replaces the file name);
+      without it the engine's ``locate_import_error`` method is used when it has one
+      (:meth:`~sme_sim_common.engine.BaseEngine.locate_import_error`). Either gets ``content={filename: bytes}``
+      (this upload) when it accepts that keyword (#55). A ``locate`` returned by the import hook (4th item) is
+      asked first: it belongs to one request, so concurrent imports never share a mapping. ``POST /api/config/import`` exists when ``xlsx`` is on or ``import_hooks`` is given. A request
       body larger than ``max_import_bytes`` (default :data:`MAX_IMPORT_BYTES`) is refused with 413 before it is
       parsed.
     * ``templates`` (needs ``templates=TemplateRegistry``): ``GET /api/templates``, ``POST /api/templates/reload``,
@@ -352,10 +378,14 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             return config_put_error(e, text, **{"model": model, **error_hooks})
         return bad(400, e)
 
-    def apply_errors(e: BaseException, filename: str, text: Optional[str], cfg: Any) -> list:
+    def apply_errors(e: BaseException, filename: str, text: Optional[str], cfg: Any,
+                     hook_locate: Any = None, uploads: Optional[dict] = None) -> list:
         """Structured errors of an imported configuration that cannot be applied (#39): located in the imported
-        text (lines only when the importer returned the text), ``sheet`` = the uploaded file name, ``row`` /
-        ``column`` from the product's ``import_locate(filename, located_error)`` hook when it finds them."""
+        text (lines only when the importer returned the text), ``sheet`` = the uploaded file name, ``sheet`` /
+        ``row`` / ``column`` from the product when it finds them (#55): first the ``locate`` the import hook
+        returned for this import (``hook_locate(located_error)``), else ``import_locate(filename, located_error)``
+        / ``engine.locate_import_error``, which also get ``content=`` (``{filename: bytes}`` of this upload) when
+        they accept it. See :func:`_import_location` for the accepted results."""
         try:
             src = text if text is not None else regen_text(cfg)
         except Exception:  # noqa: BLE001 - best effort: no text, paths from the data only
@@ -366,13 +396,16 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             if text is None:
                 x.line = x.column = None  # a regenerated text: its lines are not lines of the upload
             detail = x.to_row_error(filename)
-            if locate_import is not None:
-                try:
-                    found = locate_import(filename, x)
-                except Exception:  # noqa: BLE001 - a failing hook must not hide the error itself
-                    found = None
-                if found:
-                    detail.row, detail.column = found
+            found = None
+            try:  # a failing hook must not hide the error itself
+                if callable(hook_locate):
+                    found = hook_locate(x)
+                if not found and locate_import is not None:
+                    kw = {"content": dict(uploads or {})} if _accepts_kw(locate_import, "content") else {}
+                    found = locate_import(filename, x, **kw)
+            except Exception:  # noqa: BLE001
+                found = None
+            _import_location(detail, found)
             out.append(RowMessage(f"{filename}: {x.text()}", detail))
         return out
 
@@ -672,7 +705,8 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                 raise bad(400, "multipart field 'file' (the file to import) is required")
             first = files[0]
             ext = Path(first.filename or "").suffix.lower()
-            text = None
+            text = hook_locate = None
+            uploads: dict = {}
             if ext in hooks:
                 uploads = {(f.filename or f"upload-{i}"): await f.read() for i, f in enumerate(files)}
                 try:
@@ -685,9 +719,11 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                     raise exc from None
                 cfg, msgs = res[0], res[1]
                 text = res[2] if len(res) > 2 else None
+                hook_locate = res[3] if len(res) > 3 else None  # #55: this import's own error locator
                 what = f"configuration imported from {', '.join(uploads)}"
             elif on["xlsx"] and ext == ".xlsx":
-                cfg, msgs = xlsx.import_xlsx(await first.read(), engine.config)
+                uploads = {first.filename or "upload-0": await first.read()}
+                cfg, msgs = xlsx.import_xlsx(uploads[first.filename or "upload-0"], engine.config)
                 what = f"Excel workbook imported ({first.filename})"
             else:  # #38: never parse an unknown file type as a workbook
                 supported = sorted({*hooks, *((".xlsx",) if on["xlsx"] else ())})
@@ -709,7 +745,8 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                 for k in ("_clock_marked", "_clock_written"):  # a failed import leaves no pending clock decision
                     getattr(engine, "__dict__", {}).pop(k, None)
                 raise bad(400, "the imported configuration cannot be applied",
-                          errors=apply_errors(e, first.filename or "", text, cfg)) from None
+                          errors=apply_errors(e, first.filename or "", text, cfg, hook_locate,
+                                             uploads)) from None
             if msgs:
                 what += f", {len(msgs)} warning(s): " + "; ".join(msgs[:5]) + (" ..." if len(msgs) > 5 else "")
             engine.log_event("config", what)

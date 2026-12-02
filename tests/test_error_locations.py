@@ -237,3 +237,74 @@ def test_config_put_reload_error_that_cannot_be_located_is_unchanged():
     eng2, c2 = _put_client(Engine)  # no locate hook: a plain build error stays a plain 400 as before
     body = c2.put("/api/config", content=b"devices: [{name: boom}]").json()
     assert body["error"] == "device boom cannot be built" and "error_details" not in body
+
+# ---- #55: the import's own context reaches the product's locator (sheet / row / column, no shared state)
+
+def _hook_with_locate(text):
+    """Import hook returning a per-import ``locate`` built from the uploaded bytes (the 4th item)."""
+    def hook(engine, files):
+        name, data = next(iter(files.items()))
+        sheet = data.decode()  # each upload names its own sheet: a shared mapping would mix them up
+
+        def locate(err):
+            return {"sheet": sheet, "row": 4, "col": "type"} if err.path == "devices[boom]" else None
+        return parse_text(text, Config), [], None, locate
+    return {".xlsx": hook}
+
+
+def test_import_hook_locate_gives_sheet_row_and_column():
+    eng, c = _client(model=Config, import_hooks=_hook_with_locate("devices:\n  - name: boom\n"),
+                     import_locate=lambda f, e: (99, "never"))  # the hook's own locate is asked first
+    d = c.post("/api/config/import", files={"file": ("site.xlsx", io.BytesIO(b"Objects"))}).json()["error_details"]
+    assert (d[0]["sheet"], d[0]["row"], d[0]["column"]) == ("Objects", 4, "type")
+    assert d[0]["path"] == "devices[boom]" and "line" not in d[0]
+
+
+def test_concurrent_imports_keep_their_own_locate():
+    import asyncio
+
+    import httpx
+
+    eng, _ = _client(model=Config, import_hooks=_hook_with_locate("devices:\n  - name: boom\n"))
+    app = make_base_app(eng, manage_engine=False, config_model=Config, config_errors=HOOKS,
+                        import_hooks=_hook_with_locate("devices:\n  - name: boom\n"))
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as ac:
+            rs = await asyncio.gather(*[ac.post("/api/config/import", files={"file": (f"{n}.xlsx", n.encode())})
+                                        for n in ("A", "B", "C", "D")])
+        return [r.json()["error_details"][0]["sheet"] for r in rs]
+    assert asyncio.run(run()) == ["A", "B", "C", "D"]
+
+
+def test_locate_gets_the_upload_content_when_it_accepts_it():
+    seen = {}
+
+    def locate(filename, err, content=None):
+        seen.update(content)
+        return ("Points", 5, None)  # (sheet, row, column); None column is left out
+    eng, c = _client(model=Config, import_hooks=_boom_import(None), import_locate=locate)
+    d = c.post("/api/config/import", files={"file": ("s.yaml", io.BytesIO(b"raw-bytes"))}).json()["error_details"]
+    assert seen == {"s.yaml": b"raw-bytes"}
+    assert (d[0]["sheet"], d[0]["row"]) == ("Points", 5) and "column" not in d[0]
+
+
+class _ContentEngine(Engine):
+    def locate_import_error(self, filename, located_error, content=None):  # #55 product interface
+        return {"row": len(content[filename])}
+
+
+def test_engine_locate_method_gets_content():
+    eng = _ContentEngine(parse_text(TEXT, Config), config_text=TEXT)
+    c = TestClient(make_base_app(eng, manage_engine=False, config_model=Config, config_errors=HOOKS,
+                                 import_hooks=_boom_import(None)))
+    d = c.post("/api/config/import", files={"file": ("s.yaml", io.BytesIO(b"12345"))}).json()["error_details"]
+    assert d[0]["sheet"] == "s.yaml" and d[0]["row"] == 5 and "column" not in d[0]
+
+
+def test_a_failing_hook_locate_keeps_the_error():
+    def hook(engine, files):
+        return parse_text("devices:\n  - name: boom\n", Config), [], None, lambda e: 1 / 0
+    eng, c = _client(model=Config, import_hooks={".yaml": hook})
+    r = c.post("/api/config/import", files={"file": ("s.yaml", io.BytesIO(b"x"))})
+    assert r.status_code == 400 and r.json()["error_details"][0]["sheet"] == "s.yaml"
