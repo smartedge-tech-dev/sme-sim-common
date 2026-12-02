@@ -16,6 +16,7 @@ from __future__ import annotations
 import abc
 import asyncio
 import contextlib
+import json
 import logging
 import time
 from collections import deque
@@ -373,6 +374,7 @@ class BaseEngine(abc.ABC):
         old state. Either way the exception is re-raised and the old configuration keeps running."""
         lock = self._lock or asyncio.Lock()
         async with lock:
+            text = self._json_text(text)
             self.validate_config(config)
             new_state = self._build(config)
             old_config, old_state = self.config, self.state
@@ -391,6 +393,24 @@ class BaseEngine(abc.ABC):
         self.log_event("config", "configuration reloaded")
         self.publish({"type": "reload"})
         self._update_dirty()
+
+    def _json_text(self, text: Optional[str]) -> Optional[str]:
+        """``text`` as JSON when the config file is ``.json`` (sme-sim-common#29): a product calling
+        ``reload(cfg, yaml_text)`` directly must not leave YAML in ``config_text`` until the next save. JSON text is
+        kept as written; a YAML text is laid out like the current JSON text when there is one. ``ValueError`` (before
+        anything is touched) when the text has no JSON form."""
+        if text is None or self.config_path is None or self.config_path.suffix.lower() != ".json":
+            return text
+        from .config import _as_json_text
+
+        out = _as_json_text(text)
+        if out is text:
+            return text
+        try:
+            json.loads((self.__dict__.get("config_text") or "").lstrip(chr(0xFEFF)))
+            return merge_yaml_text(self.config_text, json.loads(out))
+        except ValueError:
+            return out
 
     def _sync_simulation(self) -> None:
         sim = getattr(self.config, "simulation", None)

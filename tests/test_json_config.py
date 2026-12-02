@@ -128,3 +128,16 @@ def test_put_without_a_json_form_is_rejected(client):
     assert eng.config_text == JSON_TEXT
     with pytest.raises(ValueError, match="not a string"):
         write_config_text(f, "a:\n  1: x\n")
+
+def test_engine_reload_with_yaml_text_for_a_json_file_keeps_json(client):
+    # #29 residual: a product calling engine.reload(cfg, yaml_text) directly (not through the web layer)
+    import asyncio
+    _, eng, f = client
+    asyncio.run(eng.reload(parse_text(NEW_YAML, Config), NEW_YAML))
+    assert json.loads(eng.config_text) == {"devices": [{"name": "z", "unit": 9}]}
+    assert eng.config_text.startswith("{") and eng.config.devices[0].name == "z"
+    asyncio.run(eng.reload(parse_text(JSON_TEXT, Config), JSON_TEXT))
+    assert eng.config_text == JSON_TEXT  # JSON kept as written
+    with pytest.raises(ValueError):
+        asyncio.run(eng.reload(parse_text(NEW_YAML, Config), "devices: []\nx: .nan\n"))
+    assert eng.config_text == JSON_TEXT and eng.config.devices[0].name == "a"
