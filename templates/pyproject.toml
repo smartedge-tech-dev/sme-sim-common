@@ -19,10 +19,10 @@ classifiers = [
 ]
 dependencies = [
   # Web shell, standard routes, config / engine / CLI helpers. 1.x only adds compatible features.
-  "sme-sim-common>=1.0,<2",
+  "sme-sim-common==2.0.0",
   "fastapi>=0.110",
   # Protocol libraries of this product go here.
-  # Add "sme-sim-common[xlsx]>=1.0,<2" instead of the line above if the product imports / exports .xlsx.
+  # Add "sme-sim-common[xlsx]==2.0.0" instead of the line above if the product imports / exports .xlsx.
 ]
 
 [project.optional-dependencies]

@@ -1,21 +1,42 @@
-# sme-sim-common
+<h1 align="center">sme-sim-common</h1>
 
-**English** | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
+<p align="center"><strong>The shared runtime behind the smart-edge simulators.</strong> Web shell, config I/O, behaviors and test helpers<br>for SME BACnetSim, SME ModbusSim, SME OCPPSim and SME SerialHub.</p>
 
-Shared runtime for the smart-edge simulator series (SME BACnetSim, SME ModbusSim, SME OCPPSim,
-SME SerialHub): the web shell (header, menus, theme, languages, About), vendor texts, the `common.*`
-UI strings, and the protocol-independent Python layer (web helpers, config I/O, behaviors, device
-templates, test helpers, PyInstaller hook). The `templates/` directory holds the build-time skeleton
-(CI, release, packaging, docs, page) that products copy by hand; it is not part of the wheel.
+<p align="center"><a href="https://pypi.org/project/sme-sim-common/"><b>PyPI</b></a> · <a href="CHANGELOG.md"><b>Changelog</b></a> · <a href="templates/CHECKLIST.md"><b>Product checklist</b></a></p>
 
-MIT-licensed, developed by [smart-edge (智届科技)](https://smartedge-tech.com).
+<p align="center"><a href="https://github.com/smartedge-tech-dev/sme-sim-common/actions/workflows/ci.yml"><img src="https://github.com/smartedge-tech-dev/sme-sim-common/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <a href="https://pypi.org/project/sme-sim-common/"><img src="https://img.shields.io/pypi/v/sme-sim-common" alt="PyPI"></a> <a href="https://github.com/smartedge-tech-dev/sme-sim-common/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-5b5bd6" alt="license MIT"></a> <img src="https://img.shields.io/badge/python-3.11%2B-3776ab" alt="python 3.11+"></p>
+
+<p align="center"><strong>English</strong> | <a href="README.ja.md">日本語</a> | <a href="README.zh-CN.md">简体中文</a></p>
+
+A Python library (FastAPI) with the protocol-independent part of every simulator in the series: the web shell
+(header, menus, theme, languages, About), vendor texts, the `common.*` UI strings, and the Python layer (web
+helpers, config I/O, behaviors, device templates, test helpers, PyInstaller hook). The `templates/` directory
+holds the build-time skeleton (CI, release, packaging, docs, page) that products copy by hand; it is not part of
+the wheel.
+
+sme-sim-common is free and MIT-licensed, developed by [smart-edge (智届科技)](https://smartedge-tech.com).
+
+## Features
+
+- **Web shell** — header, menus, light / dark theme, language switch, help and About from one `Shell.init(...)` call; products add only their own pages and accent color ([details](#page-skeleton)).
+- **Three UI languages** — English, Japanese and Simplified Chinese; `shell.*`, `common.*` and `vendor.*` strings ship with common, products add their own prefix ([details](#i18n-prefixes)).
+- **Base app and engine** — `make_base_app` and `BaseEngine` give the standard device, config, simulation, event-log and WebSocket routes; products plug in hooks instead of re-implementing them ([details](#extension-points)).
+- **Layout-preserving config save** — only changed YAML nodes are rewritten, comments, list items and anchors stay; atomic writes and server-side undo for destructive web actions ([details](#config-write-back)).
+- **Located config errors** — YAML / JSON syntax and validation errors as `<source>:<line>: <path>: <message>` with hints such as "did you mean 'datatype:'?" ([details](#config-text-errors)).
+- **Behaviors** — sine, random, random walk, sandboxed expressions, follow, ramp, counter, pulse and CSV replay, with a shared behavior editor in the UI ([details](#extension-points)).
+- **Device templates** — `TemplateRegistry` for built-in and user-local templates, plus "save device as template" ([details](#extension-points)).
+- **Excel import / export** — the `[xlsx]` extra round-trips a config through `.xlsx` with an `XlsxSchema` and row-level error details ([details](#extension-points)).
+- **MCP skeleton** — the `[mcp]` extra serves product tools at `/mcp` on the product's own web port (streamable HTTP) or over stdio ([details](#mcp-endpoint-healthz-json-logs)).
+- **Operations basics** — `GET /healthz`, JSON logs and optional token auth covering the UI, HTTP API, `/ws` and `/mcp` ([details](#optional-token-auth)).
+- **Tests and packaging** — a pytest plugin (asyncio timeout and hang dump) and a PyInstaller hook that collects the common static files ([details](#tests-and-packaging)).
+- **Product templates** — `templates/` holds the CI, release, packaging, docs and page skeleton with an adoption checklist ([details](#templates)).
 
 ## Install
 
 ```bash
-pip install "sme-sim-common>=1.0,<2"          # in a product's pyproject.toml dependencies
-pip install "sme-sim-common[xlsx]>=1.0,<2"    # with the .xlsx import / export helpers (openpyxl)
-pip install "sme-sim-common[mcp]>=1.3,<2"     # with the MCP server skeleton (official mcp SDK)
+pip install "sme-sim-common==2.0.0"           # in a product's pyproject.toml dependencies (exact pin)
+pip install "sme-sim-common[xlsx]==2.0.0"     # with the .xlsx import / export helpers (openpyxl)
+pip install "sme-sim-common[mcp]==2.0.0"      # with the MCP server skeleton (official mcp SDK)
 pip install -e ../sme-sim-common              # local development against a checkout
 ```
 
@@ -377,9 +398,10 @@ Product work never waits for a common release.
 
 ## Versioning
 
-- Semantic Versioning, first release `1.0.0`. Within 1.x only backward-compatible additions (new keys,
-  new optional parameters, new modules) and fixes; a breaking change would be 2.0 and is avoided.
-- Products depend on `sme-sim-common>=1.0,<2`.
+- Semantic Versioning. Within a major version only backward-compatible additions (new keys, new optional
+  parameters, new modules) and fixes; breaking changes go to the next major version (2.0.0, see CHANGELOG).
+- Products pin the exact common version (`sme-sim-common==X.Y.Z`) and move to a new version deliberately,
+  after running their own tests against it.
 - The single version source is `sme_sim_common.__version__`; `Shell.version` carries the same value.
 
 ## Templates
@@ -389,8 +411,11 @@ product (placeholders, port / accent registration, i18n rules, PyInstaller, PyPI
 
 ## Releasing sme-sim-common
 
-1. Update `__version__` and the `CHANGELOG.md` section `## [x.y.z] - YYYY-MM-DD`.
-2. Push the tag `vx.y.z`. `.github/workflows/release.yml` builds the sdist and wheel, checks them with
+1. Release candidate first: set `__version__` to `x.y.zrcN`, add the CHANGELOG section, merge the release
+   pull request and push the tag `vx.y.zrcN`. Each product pins `==x.y.zrcN`, runs its tests and reports.
+2. When every product reports OK on the latest rc, merge the rc sections into `## [x.y.z] - YYYY-MM-DD`, set
+   `__version__ = "x.y.z"` and push the tag `vx.y.z` the same way. Products then pin `==x.y.z`.
+3. A tag push `.github/workflows/release.yml` builds the sdist and wheel, checks them with
    `twine`, publishes to PyPI with trusted publishing (environment `pypi`) and creates the GitHub Release
    with the CHANGELOG section as notes. The workflow file name `release.yml` and the environment name
    `pypi` are registered on PyPI; do not rename them.

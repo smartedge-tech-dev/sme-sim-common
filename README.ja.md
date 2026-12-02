@@ -1,19 +1,41 @@
-# sme-sim-common
+<h1 align="center">sme-sim-common</h1>
 
-[English](README.md) | **日本語** | [简体中文](README.zh-CN.md)
+<p align="center"><strong>smart-edge シミュレーターシリーズを支える共通ランタイム。</strong><br>SME BACnetSim・SME ModbusSim・SME OCPPSim・SME SerialHub 向けの Web シェル、設定 I/O、ビヘイビア、テスト補助。</p>
 
-smart-edge のシミュレーターシリーズ（SME BACnetSim、SME ModbusSim、SME OCPPSim、SME SerialHub）の共通ランタイムです。
-Web シェル（ヘッダー、メニュー、テーマ、言語、About）、ベンダー文言、`common.*` UI 文字列、プロトコルに依存しない Python 層
+<p align="center"><a href="https://pypi.org/project/sme-sim-common/"><b>PyPI</b></a> · <a href="CHANGELOG.md"><b>変更履歴</b></a> · <a href="templates/CHECKLIST.md"><b>製品チェックリスト</b></a></p>
+
+<p align="center"><a href="https://github.com/smartedge-tech-dev/sme-sim-common/actions/workflows/ci.yml"><img src="https://github.com/smartedge-tech-dev/sme-sim-common/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <a href="https://pypi.org/project/sme-sim-common/"><img src="https://img.shields.io/pypi/v/sme-sim-common" alt="PyPI"></a> <a href="https://github.com/smartedge-tech-dev/sme-sim-common/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-5b5bd6" alt="license MIT"></a> <img src="https://img.shields.io/badge/python-3.11%2B-3776ab" alt="python 3.11+"></p>
+
+<p align="center"><a href="README.md">English</a> | <strong>日本語</strong> | <a href="README.zh-CN.md">简体中文</a></p>
+
+シリーズ各シミュレーターのプロトコルに依存しない部分をまとめた Python ライブラリ（FastAPI）です。
+Web シェル（ヘッダー、メニュー、テーマ、言語、About）、ベンダー文言、`common.*` UI 文字列、Python 層
 （Web ヘルパー、設定 I/O、ビヘイビア、デバイステンプレート、テスト補助、PyInstaller フック）を提供します。
 `templates/` ディレクトリには、各製品が手作業でコピーするビルド時の雛形（CI、リリース、パッケージング、ドキュメント、ページ）を置いています。wheel には含まれません。
 
-MIT ライセンス。開発は [smart-edge（智届科技）](https://smartedge-tech.com)。
+sme-sim-common は無料の MIT ライセンスで、[smart-edge（智届科技）](https://smartedge-tech.com) が開発しています。
+
+## 主な機能
+
+- **Web シェル** — ヘッダー、メニュー、ライト / ダークテーマ、言語切り替え、ヘルプ、About を `Shell.init(...)` 1 回で。製品は自分のページと主色だけを追加（[詳細](#ページの骨格)）。
+- **3 つの UI 言語** — 英語・日本語・簡体字中国語。`shell.*`・`common.*`・`vendor.*` の文字列は common に同梱、製品は自分のプレフィックスだけを追加（[詳細](#i18n-プレフィックス)）。
+- **ベースアプリとエンジン** — `make_base_app` と `BaseEngine` が標準のデバイス・設定・シミュレーション・イベントログ・WebSocket のルートを提供。製品は再実装せずフックを渡す（[詳細](#拡張ポイント)）。
+- **レイアウトを保つ設定保存** — 変更のあった YAML ノードだけを書き換え、コメント・リスト項目・アンカーはそのまま。アトミック書き込みと、破壊的な Web 操作のサーバー側 undo（[詳細](#設定の書き戻し)）。
+- **位置付きの設定エラー** — YAML / JSON の構文エラーと検証エラーを `<source>:<line>: <path>: <message>` で表示し、"did you mean 'datatype:'?" などのヒント付き（[詳細](README.md#config-text-errors)）。
+- **ビヘイビア** — 正弦波、ランダム、ランダムウォーク、サンドボックス化された式、追従、ランプ、カウンター、パルス、CSV リプレイ。UI の共通ビヘイビアエディター付き（[詳細](#拡張ポイント)）。
+- **デバイステンプレート** — 組み込み・ユーザーローカルのテンプレートを扱う `TemplateRegistry` と「デバイスをテンプレートとして保存」（[詳細](#拡張ポイント)）。
+- **Excel インポート / エクスポート** — `[xlsx]` extra で、`XlsxSchema` により設定を `.xlsx` と往復変換し、行単位のエラー詳細を返す（[詳細](#拡張ポイント)）。
+- **MCP の骨組み** — `[mcp]` extra で、製品のツールを製品自身の Web ポートの `/mcp`（streamable HTTP）または stdio で提供（[詳細](#mcp-エンドポイントhealthzjson-ログ)）。
+- **運用の基本** — `GET /healthz`、JSON ログ、UI・HTTP API・`/ws`・`/mcp` を守る任意のトークン認証（[詳細](#任意のトークン認証)）。
+- **テストとパッケージング** — pytest プラグイン（asyncio タイムアウトとハング時ダンプ）と、common の静的ファイルを収集する PyInstaller フック（[詳細](#テストとパッケージング)）。
+- **製品テンプレート** — `templates/` に CI・リリース・パッケージング・ドキュメント・ページの雛形と導入チェックリスト（[詳細](#テンプレート)）。
 
 ## インストール
 
 ```bash
-pip install "sme-sim-common>=1.0,<2"          # 製品の pyproject.toml の dependencies に記載
-pip install "sme-sim-common[xlsx]>=1.0,<2"    # .xlsx インポート／エクスポート補助（openpyxl）付き
+pip install "sme-sim-common==2.0.0"           # 製品の pyproject.toml の dependencies に記載（バージョン完全固定）
+pip install "sme-sim-common[xlsx]==2.0.0"     # .xlsx インポート／エクスポート補助（openpyxl）付き
+pip install "sme-sim-common[mcp]==2.0.0"      # MCP サーバーの骨組み（公式 mcp SDK）付き
 pip install -e ../sme-sim-common              # チェックアウトを使ったローカル開発
 ```
 
@@ -274,9 +296,9 @@ docker run -p 8090:8090 -e SME_SIM_TOKEN=change-me <image>
 
 ## バージョン方針
 
-- セマンティックバージョニング。初回リリースは `1.0.0`。1.x では後方互換の追加（新しいキー、新しい任意引数、新しいモジュール）と修正のみ行い、
-  破壊的変更は 2.0 となるため原則行いません。
-- 製品の依存指定は `sme-sim-common>=1.0,<2`。
+- セマンティックバージョニング。同じメジャーバージョン内では後方互換の追加（新しいキー、新しい任意引数、新しいモジュール）と
+  修正のみ行い、破壊的変更は次のメジャーバージョンに回します（2.0.0、CHANGELOG を参照）。
+- 製品は common のバージョンを完全に固定し（`sme-sim-common==X.Y.Z`）、自製品のテストを通してから意図的に新バージョンへ上げます。
 - バージョンの唯一の情報源は `sme_sim_common.__version__`。`Shell.version` も同じ値です。
 
 ## テンプレート
@@ -286,8 +308,11 @@ docker run -p 8090:8090 -e SME_SIM_TOKEN=change-me <image>
 
 ## sme-sim-common のリリース
 
-1. `__version__` と `CHANGELOG.md` の `## [x.y.z] - YYYY-MM-DD` セクションを更新します。
-2. タグ `vx.y.z` を push します。`.github/workflows/release.yml` が sdist と wheel をビルドして `twine` で検査し、
+1. まずリリース候補（rc）: `__version__` を `x.y.zrcN` にし、CHANGELOG のセクションを追加して、リリース用プルリクエストを
+   マージし、タグ `vx.y.zrcN` を push します。各製品は `==x.y.zrcN` に固定してテストを実行し、結果を報告します。
+2. 最新の rc で全製品が OK を報告したら、rc のセクションを `## [x.y.z] - YYYY-MM-DD` にまとめ、`__version__ = "x.y.z"` にして
+   同じ手順でタグ `vx.y.z` を push します。その後、製品は `==x.y.z` に固定します。
+3. タグを push すると `.github/workflows/release.yml` が sdist と wheel をビルドして `twine` で検査し、
    trusted publishing（environment `pypi`）で PyPI に公開し、CHANGELOG のセクションをノートとして GitHub Release を作成します。
    ワークフローのファイル名 `release.yml` と environment 名 `pypi` は PyPI に登録済みのため、変更しないでください。
 

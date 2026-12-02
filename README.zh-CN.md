@@ -1,19 +1,40 @@
-# sme-sim-common
+<h1 align="center">sme-sim-common</h1>
 
-[English](README.md) | [日本語](README.ja.md) | **简体中文**
+<p align="center"><strong>smart-edge 模拟器系列背后的共通运行时。</strong><br>为 SME BACnetSim、SME ModbusSim、SME OCPPSim、SME SerialHub 提供 Web 外壳、配置读写、行为与测试辅助。</p>
 
-smart-edge 模拟器系列（SME BACnetSim、SME ModbusSim、SME OCPPSim、SME SerialHub）的共通运行时：
-Web 外壳（页头、菜单、主题、语言、关于）、厂商文案、`common.*` UI 词条，以及与协议无关的 Python 层
-（Web 辅助、配置读写、行为、设备模板、测试辅助、PyInstaller hook）。
+<p align="center"><a href="https://pypi.org/project/sme-sim-common/"><b>PyPI</b></a> · <a href="CHANGELOG.md"><b>更新日志</b></a> · <a href="templates/CHECKLIST.md"><b>产品接入清单</b></a></p>
+
+<p align="center"><a href="https://github.com/smartedge-tech-dev/sme-sim-common/actions/workflows/ci.yml"><img src="https://github.com/smartedge-tech-dev/sme-sim-common/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <a href="https://pypi.org/project/sme-sim-common/"><img src="https://img.shields.io/pypi/v/sme-sim-common" alt="PyPI"></a> <a href="https://github.com/smartedge-tech-dev/sme-sim-common/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-5b5bd6" alt="license MIT"></a> <img src="https://img.shields.io/badge/python-3.11%2B-3776ab" alt="python 3.11+"></p>
+
+<p align="center"><a href="README.md">English</a> | <a href="README.ja.md">日本語</a> | <strong>简体中文</strong></p>
+
+一个 Python 库（FastAPI），汇集系列中每个模拟器与协议无关的部分：Web 外壳（页头、菜单、主题、语言、关于）、
+厂商文案、`common.*` UI 词条，以及 Python 层（Web 辅助、配置读写、行为、设备模板、测试辅助、PyInstaller hook）。
 `templates/` 目录存放各产品手工复制的构建期骨架（CI、发布、打包、文档、页面），不进入 wheel。
 
-MIT 许可，由 [smart-edge（智届科技）](https://smartedge-tech.com) 开发。
+sme-sim-common 免费且采用 MIT 许可，由 [smart-edge（智届科技）](https://smartedge-tech.com) 开发。
+
+## 功能特性
+
+- **Web 外壳** — 页头、菜单、亮 / 暗主题、语言切换、帮助和关于，一次 `Shell.init(...)` 即可；产品只需加自己的页面和主色（[详情](#页面骨架)）。
+- **三种界面语言** — 英文、日文、简体中文；`shell.*`、`common.*`、`vendor.*` 词条随 common 提供，产品只加自己的前缀（[详情](#i18n-前缀)）。
+- **基础应用与引擎** — `make_base_app` 与 `BaseEngine` 提供标准的设备、配置、仿真、事件日志和 WebSocket 路由；产品传入 hook，而不是重新实现（[详情](#扩展点)）。
+- **保留排版的配置保存** — 只改写变化的 YAML 节点，注释、列表项和锚点保持不变；原子写入，破坏性 Web 操作可在服务端撤销（undo）（[详情](#配置写回)）。
+- **带位置的配置错误** — YAML / JSON 语法错误与校验错误输出为 `<source>:<line>: <path>: <message>`，附 "did you mean 'datatype:'?" 等提示（[详情](README.md#config-text-errors)）。
+- **行为** — 正弦、随机、随机游走、沙箱化表达式、跟随、斜坡、计数器、脉冲和 CSV 回放，UI 中有共通的行为编辑器（[详情](#扩展点)）。
+- **设备模板** — `TemplateRegistry` 管理内置与用户本地模板，并支持“将设备另存为模板”（[详情](#扩展点)）。
+- **Excel 导入 / 导出** — `[xlsx]` extra 通过 `XlsxSchema` 让配置与 `.xlsx` 往返转换，并给出行级错误详情（[详情](#扩展点)）。
+- **MCP 骨架** — `[mcp]` extra 把产品的工具挂在产品自身 Web 端口的 `/mcp`（streamable HTTP）上，或通过 stdio 提供（[详情](#mcp-端点healthzjson-日志)）。
+- **运维基础** — `GET /healthz`、JSON 日志，以及覆盖 UI、HTTP API、`/ws` 和 `/mcp` 的可选 token 鉴权（[详情](#可选-token-鉴权)）。
+- **测试与打包** — pytest 插件（asyncio 超时与卡死时转储）和收集 common 静态文件的 PyInstaller hook（[详情](#测试与打包)）。
+- **产品模板** — `templates/` 提供 CI、发布、打包、文档和页面骨架，以及接入清单（[详情](#模板)）。
 
 ## 安装
 
 ```bash
-pip install "sme-sim-common>=1.0,<2"          # 写入产品 pyproject.toml 的 dependencies
-pip install "sme-sim-common[xlsx]>=1.0,<2"    # 含 .xlsx 导入 / 导出辅助（openpyxl）
+pip install "sme-sim-common==2.0.0"           # 写入产品 pyproject.toml 的 dependencies（精确锁定版本）
+pip install "sme-sim-common[xlsx]==2.0.0"     # 含 .xlsx 导入 / 导出辅助（openpyxl）
+pip install "sme-sim-common[mcp]==2.0.0"      # 含 MCP 服务端骨架（官方 mcp SDK）
 pip install -e ../sme-sim-common              # 基于本地检出的开发
 ```
 
@@ -266,9 +287,9 @@ docker run -p 8090:8090 -e SME_SIM_TOKEN=change-me <image>
 
 ## 版本策略
 
-- 语义化版本，首发 `1.0.0`。1.x 内只做向后兼容的增补（新 key、新可选参数、新模块）与修复；
-  破坏性变更即 2.0，原则上不做。
-- 产品依赖写 `sme-sim-common>=1.0,<2`。
+- 语义化版本。同一主版本内只做向后兼容的增补（新 key、新可选参数、新模块）与修复；
+  破坏性变更放到下一个主版本（2.0.0，见 CHANGELOG）。
+- 产品精确锁定 common 版本（`sme-sim-common==X.Y.Z`），先用自己的测试验证，再有意识地升级到新版本。
 - 唯一版本源是 `sme_sim_common.__version__`；`Shell.version` 与之同值。
 
 ## 模板
@@ -278,8 +299,11 @@ docker run -p 8090:8090 -e SME_SIM_TOKEN=change-me <image>
 
 ## 发布 sme-sim-common
 
-1. 更新 `__version__` 与 `CHANGELOG.md` 中的 `## [x.y.z] - YYYY-MM-DD` 段落。
-2. 推送 tag `vx.y.z`。`.github/workflows/release.yml` 会构建 sdist 与 wheel、用 `twine` 检查、
+1. 先发候选版（rc）：把 `__version__` 设为 `x.y.zrcN`，补 CHANGELOG 段落，合并发布用 pull request，推送 tag `vx.y.zrcN`。
+   各产品锁定 `==x.y.zrcN`、跑测试并反馈结果。
+2. 所有产品在最新 rc 上都反馈 OK 后，把 rc 段落合并为 `## [x.y.z] - YYYY-MM-DD`，设 `__version__ = "x.y.z"`，
+   按同样方式推送 tag `vx.y.z`。之后产品锁定 `==x.y.z`。
+3. 推送 tag 后，`.github/workflows/release.yml` 会构建 sdist 与 wheel、用 `twine` 检查、
    通过 trusted publishing（environment `pypi`）发布到 PyPI，并以 CHANGELOG 段落为说明创建 GitHub Release。
    workflow 文件名 `release.yml` 与 environment 名 `pypi` 已在 PyPI 登记，请勿改名。
 
