@@ -73,6 +73,22 @@ Products now pin the exact common version (`==X.Y.Z`; release candidates first, 
   columns included); the first cell no longer matters, so a cleared / rewritten first cell no longer imports the
   help row as data (#41).
 
+### Product integration
+- Pin `sme-sim-common==2.0.0rc1` for acceptance, then `==2.0.0`.
+- `.json` config files (#29): save through `write_config_text` (it converts YAML to JSON for a `.json` path and
+  refuses text with no JSON form). A product with its own save path (sme-ocpp-sim `write_back_checked`) must call
+  it or do the same check.
+- Run-time clock (#30): if the product changes `simulation.running` / `time_scale` itself, or its import hooks
+  rebuild the simulation block, override `BaseEngine.clock_keys_to_write` (return only your own keys).
+- Comment-only edits (#31): `PUT /api/config` calls `BaseEngine.mark_text_edited()`; see the #43 entry for
+  products that override `is_dirty`.
+- Excel import errors (#39): implement `BaseEngine.locate_import_error` (or pass `import_locate=`) to get row /
+  column of apply errors.
+- Strict inputs (#37, #38, #39): tests that relied on lenient `running` / `time_scale`, unknown behavior
+  parameters, duplicate keys, empty config PUT or unknown import extensions need updating (see Breaking).
+- sme-bacnet-sim overrides `render_config_text`: accept `donor=` and pass it to `merge_yaml_text` so undo of a
+  device delete keeps its lines after other edits (#28, sme-bacnet-sim#42).
+
 ## [1.5.1] - 2026-12-02
 
 ### Added
@@ -181,8 +197,8 @@ Products now pin the exact common version (`==X.Y.Z`; release candidates first, 
 - Config errors (#23): sme-modbus-sim drops the generic part of its `config_errors.py` and the `PUT /api/config`
   route workaround, passing its message locator / protocol hints / partial checks as
   `config_errors={"locate": ..., "hints": ..., "extra": ...}` to `make_base_app` and `run_validate`. sme-ocpp-sim
-  gets located lines and `error_details` for `validate` / `PUT /api/config` as is (pass `config_model=` to
-  `run_validate` for "did you mean"). sme-bacnet-sim: `run_validate` output becomes one located line per error, its
+  gets located lines and `error_details` for `PUT /api/config` as is (it has no config `validate` command; its
+  start-up config errors are its own, #49). sme-bacnet-sim: `run_validate` output becomes one located line per error, its
   duplicate `_bad()` can go and `pydantic_errors(..., model=...)` replaces its `_pydantic_errors`.
 
 ## [1.4.1] - 2026-12-02
