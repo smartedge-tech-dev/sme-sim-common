@@ -13,9 +13,9 @@ MIT-licensed, developed by [smart-edge (智届科技)](https://smartedge-tech.co
 ## Install
 
 ```bash
-pip install "sme-sim-common>=1.0,<2"          # in a product's pyproject.toml dependencies
-pip install "sme-sim-common[xlsx]>=1.0,<2"    # with the .xlsx import / export helpers (openpyxl)
-pip install "sme-sim-common[mcp]>=1.3,<2"     # with the MCP server skeleton (official mcp SDK)
+pip install "sme-sim-common==2.0.0"           # in a product's pyproject.toml dependencies (exact pin)
+pip install "sme-sim-common[xlsx]==2.0.0"     # with the .xlsx import / export helpers (openpyxl)
+pip install "sme-sim-common[mcp]==2.0.0"      # with the MCP server skeleton (official mcp SDK)
 pip install -e ../sme-sim-common              # local development against a checkout
 ```
 
@@ -377,9 +377,10 @@ Product work never waits for a common release.
 
 ## Versioning
 
-- Semantic Versioning, first release `1.0.0`. Within 1.x only backward-compatible additions (new keys,
-  new optional parameters, new modules) and fixes; a breaking change would be 2.0 and is avoided.
-- Products depend on `sme-sim-common>=1.0,<2`.
+- Semantic Versioning. Within a major version only backward-compatible additions (new keys, new optional
+  parameters, new modules) and fixes; breaking changes go to the next major version (2.0.0, see CHANGELOG).
+- Products pin the exact common version (`sme-sim-common==X.Y.Z`) and move to a new version deliberately,
+  after running their own tests against it.
 - The single version source is `sme_sim_common.__version__`; `Shell.version` carries the same value.
 
 ## Templates
@@ -389,8 +390,11 @@ product (placeholders, port / accent registration, i18n rules, PyInstaller, PyPI
 
 ## Releasing sme-sim-common
 
-1. Update `__version__` and the `CHANGELOG.md` section `## [x.y.z] - YYYY-MM-DD`.
-2. Push the tag `vx.y.z`. `.github/workflows/release.yml` builds the sdist and wheel, checks them with
+1. Release candidate first: set `__version__` to `x.y.zrcN`, add the CHANGELOG section, merge the release
+   pull request and push the tag `vx.y.zrcN`. Each product pins `==x.y.zrcN`, runs its tests and reports.
+2. When every product reports OK on the latest rc, merge the rc sections into `## [x.y.z] - YYYY-MM-DD`, set
+   `__version__ = "x.y.z"` and push the tag `vx.y.z` the same way. Products then pin `==x.y.z`.
+3. A tag push `.github/workflows/release.yml` builds the sdist and wheel, checks them with
    `twine`, publishes to PyPI with trusted publishing (environment `pypi`) and creates the GitHub Release
    with the CHANGELOG section as notes. The workflow file name `release.yml` and the environment name
    `pypi` are registered on PyPI; do not rename them.
