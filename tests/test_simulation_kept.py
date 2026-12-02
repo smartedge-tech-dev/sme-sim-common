@@ -208,7 +208,7 @@ class _ProductClockEngine(Engine):
     product_keys = set()
 
     def clock_keys_to_write(self, old_config, new_config):
-        return set(self.product_keys) | super().clock_keys_to_write(old_config, new_config)
+        return set(self.product_keys)  # marks are added by common, no super() needed
 
 
 @pytest.mark.parametrize("override", [False, True], ids=["default", "override"])

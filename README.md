@@ -168,7 +168,7 @@ subclass, or a hook passed to `make_base_app`. Implement one only when the case 
 - `BaseEngine.yaml_normalize(data)`: when coerced values or spelled-out defaults must not count as changes.
 - `BaseEngine.clock_keys_to_write(old_config, new_config) -> set`: when your product changes
   `simulation.running` / `time_scale` itself or your import hooks rebuild the simulation block: return the keys
-  set on purpose (`| super()...`), so they are written even when equal to the run-time value (#30).
+  set on purpose (marks from `mark_clock_deliberate` and an import's own clock are added by common), so they are written even when equal to the run-time value (#30).
   `mark_clock_deliberate(keys)` before the re-render still works as a call-site alternative.
 - `BaseEngine.locate_import_error(filename, located_error) -> (row, column) | None`: when your importer knows
   which row / column of the uploaded file produced a config path (#39); `make_base_app(import_locate=...)` takes

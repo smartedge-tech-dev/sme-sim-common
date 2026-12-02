@@ -248,7 +248,10 @@ class BaseEngine(abc.ABC):
         keys = self.__dict__.get("_clock_keys")
         if not keys:
             return data
+        # the product's answer plus the marks (mark_clock_deliberate / an import's own clock): an override does
+        # not have to remember super()
         written = set(self.clock_keys_to_write(self.__dict__.get("config"), config) or ())
+        written |= set(self.__dict__.get("_clock_marked") or ())
         self._clock_written = written  # dropped from the record by the reload / config_changed that follows
         return clock_as_written(data, base, {k: getattr(self, k) for k in keys if k not in written})
 
@@ -261,16 +264,16 @@ class BaseEngine(abc.ABC):
         when their value differs from the run-time one; otherwise they are taken for the run-time mirror and keep
         the text's value.
 
-        Default: the keys marked with :meth:`mark_clock_deliberate`; for an import without text the web layer marks
-        those the imported config sets on its own ``simulation`` object (``model_fields_set``,
-        :func:`deliberate_clock_keys`). Override when your product changes simulation values itself or your import
-        hooks rebuild the simulation block (copy it without marking the fields as set), and return the keys set on
-        purpose ``| super().clock_keys_to_write(old_config, new_config)`` (keeps the marks)."""
-        return set(self.__dict__.get("_clock_marked") or ())
+        Default: none. Common always adds the keys marked with :meth:`mark_clock_deliberate` and, for an import
+        without text, those the imported config sets on its own ``simulation`` object (``model_fields_set``,
+        :func:`deliberate_clock_keys`), so an override returns only its own keys (no ``super()`` needed). Override
+        when your product changes simulation values itself or your import hooks rebuild the simulation block (copy
+        it without marking the fields as set)."""
+        return set()
 
     def mark_clock_deliberate(self, keys: Any) -> None:
-        """Call-site alternative to overriding :meth:`clock_keys_to_write` (kept for compatibility; read by its
-        default): the next re-render also writes these ``simulation`` keys, and the next :meth:`reload` / :meth:`config_changed` drops
+        """Call-site alternative to overriding :meth:`clock_keys_to_write` (kept for compatibility; always added to
+        its answer): the next re-render also writes these ``simulation`` keys, and the next :meth:`reload` / :meth:`config_changed` drops
         them from the run-time record (sme-sim-common#30). Call before that reload / config_changed."""
         self.__dict__["_clock_marked"] = set(keys)
 
