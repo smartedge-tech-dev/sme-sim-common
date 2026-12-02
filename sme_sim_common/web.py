@@ -166,6 +166,18 @@ def _key_type(item_model, attr: str) -> type:
     return str
 
 
+def _no_data(text: str) -> bool:
+    """``True`` for a config text without data: empty, blanks or comments only (YAML ``null``). A syntax error is
+    left to the parser, which reports it with its line."""
+    import yaml
+    if not text.strip():
+        return True
+    try:
+        return yaml.safe_load(text) is None
+    except yaml.YAMLError:
+        return False
+
+
 def _accepts_kw(fn, name: str) -> bool:
     """Whether ``fn`` takes the keyword argument ``name`` (by name or through ``**kwargs``)."""
     import inspect
@@ -411,6 +423,16 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
         except ValueError:
             return out
 
+    async def text_body(request: Request) -> str:
+        """The request body as UTF-8 text; 400 (not 500) when it is not UTF-8 (#38)."""
+        raw = await request.body()
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as e:
+            line = raw[:e.start].count(b"\n") + 1
+            raise bad(400, f"the request body is not UTF-8 text (invalid byte 0x{raw[e.start]:02x} at line {line}, "
+                           f"byte {e.start}); send the configuration encoded as UTF-8") from None
+
     async def apply(cfg, text: Optional[str] = None) -> None:
         try:
             await engine.reload(cfg, text)
@@ -445,8 +467,10 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
         return yaml_response(engine.config_text)
 
     async def config_put(request: Request):
-        text = (await request.body()).decode("utf-8")
+        text = await text_body(request)
         try:
+            if _no_data(text):  # #38: an empty / comment-only text never replaces the configuration
+                raise bad(400, "the configuration text is empty (only blanks or comments): nothing was changed")
             cfg = parse_text(text, model_cls)
         except (yaml.YAMLError, ValueError) as e:  # pydantic ValidationError is a ValueError
             raise text_error(e, text, model_cls) from None
@@ -498,6 +522,12 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             std = ("running", "time_scale")
             rest = {k: v for k, v in body.items() if k not in std}
             extra = None
+            # #38: strict types, no bool() / float() coercion ("false" is not false, true is not 1.0)
+            if body.get("running") is not None and not isinstance(body["running"], bool):
+                raise bad(400, f"running must be true or false (a JSON boolean), got {body['running']!r}")
+            ts = body.get("time_scale")
+            if ts is not None and (isinstance(ts, bool) or not isinstance(ts, (int, float))):
+                raise bad(400, f"time_scale must be a number, got {ts!r}")
             try:
                 if simulation_hook is None or any(k in body for k in std):
                     engine.set_running(body.get("running"), body.get("time_scale"))
@@ -578,11 +608,13 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                 cfg, msgs = res[0], res[1]
                 text = res[2] if len(res) > 2 else None
                 what = f"configuration imported from {', '.join(uploads)}"
-            elif on["xlsx"]:
+            elif on["xlsx"] and ext == ".xlsx":
                 cfg, msgs = xlsx.import_xlsx(await first.read(), engine.config)
                 what = f"Excel workbook imported ({first.filename})"
-            else:
-                raise bad(400, f"cannot import {first.filename or 'the file'!r}: supported {', '.join(sorted(hooks))}")
+            else:  # #38: never parse an unknown file type as a workbook
+                supported = sorted({*hooks, *((".xlsx",) if on["xlsx"] else ())})
+                raise bad(400, f"unsupported file type {ext or '(no extension)'} ({first.filename or 'the file'}): "
+                               f"supported {', '.join(supported)}")
             raw = list(msgs or [])
             msgs = [str(m) for m in raw]
             if cfg is None:
@@ -829,7 +861,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
         async def device_config_put(request: Request):
             device = request.path_params["device"]
             i, old = device_or_404(device)
-            text = (await request.body()).decode("utf-8")
+            text = await text_body(request)
             try:
                 data = yaml.safe_load(text)
             except yaml.YAMLError as e:
