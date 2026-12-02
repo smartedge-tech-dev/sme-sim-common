@@ -351,6 +351,7 @@ class XlsxSchema:
         self.export_file = export_file
         #: Rows read per sheet on import before giving up (see :data:`MAX_ROWS`; ``Sheet.max_rows`` overrides).
         self.max_rows = max_rows
+        self._row_names: Dict[Tuple[str, int], set] = {}  # (sheet, row) -> cell values of the last import
 
     # ------------------------------------------------------------ writing
 
@@ -543,6 +544,7 @@ class XlsxSchema:
                 if col not in raw:
                     errors.append(f"{sheet.title} row {row_no}, column {col!r}: required")
             out.append(SheetRow(row_no, conv, raw, ok=len(errors) == n))
+            self._row_names[(sheet.title, row_no)] = {str(v) for v in raw.values() if isinstance(v, (str, int))}
         return out
 
     @staticmethod
@@ -571,6 +573,20 @@ class XlsxSchema:
         except Exception:  # noqa: BLE001 - a product hook bug only loses the dynamic help texts
             return {}
 
+    def _drop_owner(self, errors: List[str]) -> List[str]:
+        """``"<sheet> row N: X: message"`` -> ``"<sheet> row N: message"`` when a cell of that row is ``X`` (#39: the
+        row already names the item)."""
+        out: List[str] = []
+        for e in errors:
+            m = _ROW_RE.match(str(e))
+            names = self._row_names.get((m["sheet"], int(m["row"]))) if m else None
+            owner, sep, rest = m["message"].partition(": ") if m else ("", "", "")
+            if names and sep and rest.strip() and owner in names:
+                head = str(e)[:m.start("message")]
+                e = RowMessage(head + rest, RowError(sheet=m["sheet"], row=int(m["row"]), column=m["column"], message=rest))
+            out.append(e)
+        return out
+
     def import_xlsx(self, data: bytes, base: Any = None) -> Tuple[Any, List[str]]:
         """``(config, warnings)`` on success, ``(None, errors)`` on failure; never raises."""
         try:
@@ -585,6 +601,7 @@ class XlsxSchema:
             return None, [f"not a readable .xlsx file: {e}"]
         errors: List[str] = []
         warnings: List[str] = []
+        self._row_names = {}
         try:
             for title, s in self.sheets.items():
                 if not s.optional and title not in wb.sheetnames:
@@ -597,7 +614,7 @@ class XlsxSchema:
             try:
                 cfg = self.build(tables, base, errors, warnings)
                 if errors:
-                    return None, errors
+                    return None, self._drop_owner(errors)
                 if isinstance(cfg, dict) and self.model is not None:
                     cfg = self.model.model_validate(cfg)
             except ValidationError as e:

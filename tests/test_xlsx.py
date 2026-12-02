@@ -273,3 +273,18 @@ def test_row_cap_stops_reading():
     capped = [dataclasses.replace(SCHEMA.sheets["Devices"], max_rows=3), SCHEMA.sheets["Points"]]
     cfg, errors = X.XlsxSchema(capped, build=build, model=Config).import_xlsx(data)
     assert errors == ["Devices: more than 3 rows (row limit), import refused"]
+
+
+def test_row_error_drops_repeated_item_name():
+    """#39: ``<sheet> row N: X: msg`` loses ``X: `` when a cell of that row is X (the row names the item)."""
+    def build_err(tables, base, errors, warnings):
+        for r in tables["Devices"]:
+            errors.append(f"Devices row {r.row_no}: {r.values['name']}: unknown template 'x'")
+            errors.append(f"Devices row {r.row_no}: other: kept as is")
+        return None
+
+    schema = X.XlsxSchema([X.Sheet("Devices", [("name", "n")], required=("name",))], build=build_err)
+    cfg, errors = X.import_xlsx(_book({"Devices": [["name"], ["# help"], ["T"]]}), schema=schema)
+    assert cfg is None
+    assert errors == ["Devices row 3: unknown template 'x'", "Devices row 3: other: kept as is"]
+    assert X.error_details(errors)[0]["message"] == "unknown template 'x'"
