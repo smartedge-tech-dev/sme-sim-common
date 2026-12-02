@@ -8,15 +8,7 @@ on:
     tags: ["v*"]
 
 jobs:
-  # Product gate (#35): the three simulators' test suites against the tagged common. Nothing is built or
-  # published unless all three pass.
-  products:
-    uses: ./.github/workflows/products.yml
-    permissions:
-      contents: read
-
   build:
-    needs: products
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

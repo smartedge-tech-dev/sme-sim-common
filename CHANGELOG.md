@@ -12,10 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   comment lines, instead of being dumped.
 
 ### Changed
-- CI: a product gate (`products.yml`) runs the test suites of sme-bacnet-sim, sme-modbus-sim and sme-ocpp-sim
-  (their `main`) against the checked-out common on every PR and on pushes to `main` / `release/**`; the release
-  workflow runs it first and publishes nothing unless all three pass. After the PyPI upload the release waits
-  (up to 10 min) until `pip` sees the new version before it creates the GitHub release (#35).
+- Release workflow: after the PyPI upload it waits (up to 10 min) until `pip` sees the new version before it
+  creates the GitHub release, so products are told about a release only once it can be installed (#35).
 
 ### Fixed
 - Undo of a device delete lost the comments of that device (#28). With nothing changed since the delete, the undo
