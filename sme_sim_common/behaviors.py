@@ -16,6 +16,7 @@ from __future__ import annotations
 import ast
 import bisect
 import csv
+import difflib
 import math
 import random as _random
 import re
@@ -42,18 +43,80 @@ def _clamp(v, lo, hi):
     return max(lo, min(hi, v))
 
 
+class ExpressionError(ValueError):
+    pass
+
+
+# Evaluation limits. An expression has no loops, so its work is bounded by its size (MAX_EXPR_LEN) as long as
+# no single operation can explode: integer results are capped at MAX_INT_BITS, sequence (str / list / tuple)
+# results at MAX_SEQ_LEN items, and the operations that could build huge values (``**``, ``*``, ``+``, ``%``,
+# ``sum``, ``round``) are routed through the guards below. A guard fails fast with ExpressionError.
+MAX_EXPR_LEN = 4096
+MAX_INT_BITS = 10_000
+MAX_SEQ_LEN = 10_000
+_SEQ = (str, bytes, list, tuple)
+
+
+def _limit(v):
+    if isinstance(v, int) and v.bit_length() > MAX_INT_BITS:
+        raise ExpressionError(f"integer result too large (more than {MAX_INT_BITS} bits)")
+    if isinstance(v, _SEQ) and len(v) > MAX_SEQ_LEN:
+        raise ExpressionError(f"result too long ({len(v)} items, limit {MAX_SEQ_LEN})")
+    return v
+
+
+def _g_pow(a, b):
+    if isinstance(a, int) and isinstance(b, int) and b > 0 and abs(a) > 1 \
+            and (abs(a).bit_length() - 1) * b > MAX_INT_BITS:
+        raise ExpressionError(f"integer result too large: {a}**{b} (limit {MAX_INT_BITS} bits)")
+    return _limit(a ** b)
+
+
+def _g_mul(a, b):
+    for seq, n in ((a, b), (b, a)):
+        if isinstance(seq, _SEQ) and isinstance(n, int) and len(seq) * max(n, 0) > MAX_SEQ_LEN:
+            raise ExpressionError(f"repetition too long: {len(seq)} items * {n} (limit {MAX_SEQ_LEN})")
+    if isinstance(a, int) and isinstance(b, int) and a.bit_length() + b.bit_length() > MAX_INT_BITS + 1:
+        raise ExpressionError(f"integer result too large (more than {MAX_INT_BITS} bits)")
+    return _limit(a * b)
+
+
+def _g_add(a, b):
+    return _limit(a + b)
+
+
+def _g_mod(a, b):
+    if isinstance(a, (str, bytes)):
+        raise ExpressionError("string formatting with % is not allowed")
+    return a % b
+
+
+def _sum(items, start=0):
+    if not isinstance(start, (int, float)):
+        raise ExpressionError("sum() only adds numbers")
+    return _limit(sum(items, start))
+
+
+def _round(x, ndigits=None):
+    if ndigits is None:
+        return _limit(round(x))
+    if isinstance(ndigits, int) and abs(ndigits) > 400:  # round(int, -n) computes 10**n
+        raise ExpressionError(f"round(): ndigits {ndigits} out of range (-400..400)")
+    return round(x, ndigits)
+
+
+_GUARDS = {"__g_pow": _g_pow, "__g_mul": _g_mul, "__g_add": _g_add, "__g_mod": _g_mod}
+_GUARDED_OPS = {ast.Pow: "__g_pow", ast.Mult: "__g_mul", ast.Add: "__g_add", ast.Mod: "__g_mod"}
+
+
 FUNCTIONS: Dict[str, Any] = {
     "sin": math.sin, "cos": math.cos, "tan": math.tan, "exp": math.exp, "log": math.log,
-    "sqrt": math.sqrt, "pi": math.pi, "abs": abs, "min": min, "max": max, "round": round,
-    "int": int, "float": float, "bool": bool, "sum": sum, "clamp": _clamp,
+    "sqrt": math.sqrt, "pi": math.pi, "abs": abs, "min": min, "max": max, "round": _round,
+    "int": int, "float": float, "bool": bool, "sum": _sum, "clamp": _clamp,
     "random": _random.random, "uniform": _random.uniform,
     "noise": lambda a=1.0: _random.uniform(-a, a),
     "gauss": lambda sigma=1.0: _random.gauss(0, sigma),
 }
-
-
-class ExpressionError(ValueError):
-    pass
 
 
 ENGINE_NAMES: Tuple[str, ...] = ("t", "dt", "hour", "pv")
@@ -84,12 +147,40 @@ _CALLABLE_NAMES = frozenset({n for n, f in FUNCTIONS.items() if callable(f)} | {
 _VALUE_NAMES = frozenset({n for n, f in FUNCTIONS.items() if not callable(f)} | {"t", "dt", "hour"})
 
 
+def _guard_tree(tree: ast.Expression) -> None:
+    """Replace every ``**`` / ``*`` / ``+`` / ``%`` by a call to its guard (in place, without recursion)."""
+    calls: Dict[int, ast.Call] = {}
+    nodes = list(ast.walk(tree))
+    for n in nodes:
+        if isinstance(n, ast.BinOp) and type(n.op) in _GUARDED_OPS:
+            calls[id(n)] = ast.Call(func=ast.Name(id=_GUARDED_OPS[type(n.op)], ctx=ast.Load()),
+                                    args=[n.left, n.right], keywords=[])
+    for n in nodes + list(calls.values()):
+        for field, value in ast.iter_fields(n):
+            if isinstance(value, ast.AST) and id(value) in calls:
+                setattr(n, field, calls[id(value)])
+            elif isinstance(value, list):
+                value[:] = [calls.get(id(v), v) if isinstance(v, ast.AST) else v for v in value]
+    ast.fix_missing_locations(tree)
+
+
 def compile_expr(src: str) -> Callable[[Dict[str, Any]], Any]:
-    """Compile a restricted expression; returns fn(names) -> value."""
+    """Compile a restricted expression; returns fn(names) -> value.
+
+    Evaluation is bounded (``MAX_EXPR_LEN`` / ``MAX_INT_BITS`` / ``MAX_SEQ_LEN``): an operation that would build
+    a huge number or sequence raises :class:`ExpressionError` instead of hanging the process. Constant parts
+    (``9**9**9``, ``[0]*10**9``) are rejected here already, parts that depend on run-time values (``t**t**t``)
+    when ``fn`` is called (the behavior's step then fails like any other behavior error).
+    """
+    src = str(src)
+    if len(src) > MAX_EXPR_LEN:
+        raise ExpressionError(f"expression too long ({len(src)} characters, limit {MAX_EXPR_LEN})")
     try:
-        tree = ast.parse(str(src), mode="eval")
+        tree = ast.parse(src, mode="eval")
     except SyntaxError as e:
         raise ExpressionError(f"syntax error in {src!r}: {e.msg}") from None
+    except (RecursionError, MemoryError):
+        raise ExpressionError(f"expression too deeply nested: {src!r}") from None
     for node in ast.walk(tree):
         if not isinstance(node, _ALLOWED_NODES):
             raise ExpressionError(f"not allowed in expression {src!r}: {type(node).__name__}")
@@ -97,6 +188,8 @@ def compile_expr(src: str) -> Callable[[Dict[str, Any]], Any]:
             raise ExpressionError(f"dunder names not allowed in {src!r}")
         if isinstance(node, ast.Call) and not isinstance(node.func, ast.Name):
             raise ExpressionError(f"only plain function calls allowed in {src!r}")
+        if isinstance(node, ast.Constant) and isinstance(node.value, float) and not math.isfinite(node.value):
+            raise ExpressionError(f"non-finite number in {src!r}")
     # A function used as a value (``pv > 3``) or a value called (``t(1)``) would only fail on every tick.
     called = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
     for node in ast.walk(tree):
@@ -109,11 +202,35 @@ def compile_expr(src: str) -> Callable[[Dict[str, Any]], Any]:
         elif node.id in _CALLABLE_NAMES:
             hint = "pv(device, point)" if node.id == "pv" else f"{node.id}(...)"
             raise ExpressionError(f"{node.id!r} is a function; call it as {hint} in {src!r}")
-    code = compile(tree, "<expr>", "eval")
-    env = {"__builtins__": {}, **FUNCTIONS}
+    _guard_tree(tree)
+    env = {"__builtins__": {}, **FUNCTIONS, **_GUARDS}
+    try:
+        code = compile(tree, "<expr>", "eval")
+    except (RecursionError, MemoryError):
+        raise ExpressionError(f"expression too deeply nested: {src!r}") from None
+    # Constant parts: evaluate every maximal call / guarded operation without point or engine names now (bounded
+    # by the guards),
+    # so ``9**9**9`` is rejected when the behavior is set, not on the first tick. Other errors (``1/0``) are
+    # left to run time, as before.
+    stack: List[ast.AST] = [tree.body]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Call) and all(not isinstance(n, ast.Name) or n.id in _GUARDS or n.id in FUNCTIONS
+                                              for n in ast.walk(node)):
+            try:
+                eval(compile(ast.Expression(body=node), "<expr>", "eval"), env, {})  # noqa: S307
+            except ExpressionError as e:
+                raise ExpressionError(f"{e} in {src!r}") from None
+            except Exception:  # noqa: BLE001 - left to run time
+                pass
+            continue
+        stack.extend(ast.iter_child_nodes(node))
 
     def run(names: Dict[str, Any]) -> Any:
-        return eval(code, env, names)  # noqa: S307 - AST-whitelisted
+        try:
+            return eval(code, env, names)  # noqa: S307 - AST-whitelisted, guarded
+        except ExpressionError as e:
+            raise ExpressionError(f"{e} in {src!r}") from None
 
     return run
 
@@ -418,8 +535,13 @@ BEHAVIORS = {
 
 
 def make_behavior(spec: Optional[Dict[str, Any]], base_dir: Optional[Path] = None,
-                  discrete: bool = False, coerce: Optional[Callable[[Any], Any]] = None) -> Optional[Behavior]:
+                  discrete: bool = False, coerce: Optional[Callable[[Any], Any]] = None,
+                  schema: Optional[List[Dict[str, Any]]] = None) -> Optional[Behavior]:
     """Build a behavior; ``base_dir`` resolves relative replay files (the config file's directory).
+
+    ``schema`` (default :data:`BEHAVIOR_SCHEMA`) is the product's behavior schema, the same list it passes to
+    ``create_app(behavior_schema=...)``; unknown parameters are checked against it (#48). A product that adds
+    parameters or types passes its schema here. A type the schema does not list is not checked for unknown keys.
 
     ``discrete`` / ``coerce`` only affect ``replay`` (step-hold and value conversion for the point's datatype;
     the product derives both from its own point model).
@@ -432,6 +554,7 @@ def make_behavior(spec: Optional[Dict[str, Any]], base_dir: Optional[Path] = Non
     cls = BEHAVIORS.get(kind)
     if cls is None:
         raise ValueError(f"unknown behavior type: {kind!r} (known: {', '.join(BEHAVIORS)})")
+    check_behavior_values(spec, schema)
     try:
         if cls is Replay:
             return Replay(spec, base_dir, discrete, coerce)
@@ -482,13 +605,79 @@ def _is_number(v: Any) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
+def _non_finite(value: Any, where: str) -> List[str]:
+    """Messages for every non-finite float (``inf`` / ``-inf`` / ``nan``) in ``value``, nested values included."""
+    out: List[str] = []
+    stack = [value]
+    while stack:
+        v = stack.pop()
+        if isinstance(v, float) and not math.isfinite(v):
+            out.append(f"{where} must not contain a non-finite number, got {v!r}")
+        elif isinstance(v, dict):
+            stack.extend(v.keys())
+            stack.extend(v.values())
+        elif isinstance(v, (list, tuple, set)):
+            stack.extend(v)
+    return out
+
+
+def _relation_errors(kind: str, nums: Dict[str, float]) -> List[str]:
+    """Checks that involve a parameter's sign or two parameters (values already parsed, defaults filled in)."""
+    errors: List[str] = []
+    if kind == "sine" and "period" in nums and nums["period"] <= 0:
+        errors.append(f"sine: 'period' must be > 0, got {nums['period']:g}")
+    if kind in ("random", "random_walk") and "min" in nums and "max" in nums and nums["min"] > nums["max"]:
+        errors.append(f"{kind}: 'min' ({nums['min']:g}) must be <= 'max' ({nums['max']:g})")
+    return errors
+
+
+def _unknown_param_msg(kind: str, key: Any, known: Iterable[str]) -> str:
+    """``unknown parameter 'perod' (did you mean 'period'?; known: ...)`` (#48)."""
+    known = list(known)
+    close = difflib.get_close_matches(str(key), known, n=1)
+    hint = f"did you mean {close[0]!r}?; " if close else ""
+    return f"{kind}: unknown parameter {key!r} ({hint}known: {', '.join(known) or 'none'})"
+
+
+def check_behavior_values(spec: Dict[str, Any], schema: Optional[List[Dict[str, Any]]] = None) -> None:
+    """Value checks :func:`make_behavior` runs on every spec (also one read from a config file, which may not have
+    gone through :func:`validate_behavior`): no non-finite number anywhere, ``sine.period`` > 0 and
+    ``random`` / ``random_walk`` ``min`` <= ``max``, and no unknown parameter (with a did-you-mean hint, #48). Raises ``ValueError`` listing every problem."""
+    kind = str(spec.get("type"))
+    errors = _non_finite(spec, kind)
+    entry = next((s for s in (BEHAVIOR_SCHEMA if schema is None else schema) if s["type"] == kind), None)
+    if entry is not None:  # a type the schema does not describe is the product's own: no unknown-key check
+        known = [p["name"] for p in entry["params"]]
+        errors += [_unknown_param_msg(kind, k, known) for k in spec if k != "type" and k not in known]
+    nums: Dict[str, float] = {}
+    for s in BEHAVIOR_SCHEMA:
+        if s["type"] != kind:
+            continue
+        for p in s["params"]:
+            if p["kind"] != "number":
+                continue
+            v = spec.get(p["name"], p["default"])
+            try:
+                if v is not None and not isinstance(v, bool):
+                    nums[p["name"]] = float(v)
+            except (TypeError, ValueError, OverflowError):
+                errors.append(f"{kind}: {p['name']!r} must be a finite number, got {v!r}")
+    errors += _relation_errors(kind, {k: x for k, x in nums.items() if math.isfinite(x)})
+    if errors:
+        err = ValueError("; ".join(errors))
+        err.errors = errors  # type: ignore[attr-defined]
+        raise err
+
+
 def validate_behavior(spec: Any, schema: Optional[List[Dict[str, Any]]] = None) -> Optional[Dict[str, Any]]:
     """Check a behavior spec against ``schema`` (default :data:`BEHAVIOR_SCHEMA`); returns the spec, or ``None``
     for no behavior (``None`` / ``{}`` / type ``none`` / ``static``).
 
     Checks the type, required parameters, the kind of every known parameter (numeric strings count as numbers,
-    expression strings are compiled), ``min`` / ``max`` and ``choices``. Keys the schema does not know are kept
-    (the behavior ignores them). Raises ``ValueError`` listing every problem (``.errors``: the list).
+    expression strings are compiled), ``min`` / ``max`` and ``choices``, the relations between parameters
+    (``sine.period`` > 0, ``random`` / ``random_walk`` ``min`` <= ``max``, see :func:`check_behavior_values`),
+    and rejects keys the schema does not know and non-finite numbers (``inf`` / ``nan``) anywhere in the spec.
+    Raises ``ValueError`` listing every problem (``.errors``: the list); nothing is applied by this function.
     """
     if spec is None or spec == {}:
         return None
@@ -501,25 +690,41 @@ def validate_behavior(spec: Any, schema: Optional[List[Dict[str, Any]]] = None) 
     if kind not in types:
         raise ValueError(f"unknown behavior type: {kind!r} (known: {', '.join(types)})")
     errors: List[str] = []
+    pkinds = {p["name"]: p["kind"] for p in types[kind]["params"]}
+    for key, v in spec.items():
+        if key != "type" and key not in pkinds:
+            errors.append(_unknown_param_msg(kind, key, pkinds))
+        if pkinds.get(key) not in ("number", "expr"):  # those two check their own value below
+            errors += _non_finite(v, f"{kind}: {key!r}")
+    nums: Dict[str, float] = {}
     for p in types[kind]["params"]:
         name, v = p["name"], spec.get(p["name"])
         if v is None or (isinstance(v, str) and not v.strip() and p["kind"] != "text"):
             if p.get("required"):
                 errors.append(f"{kind}: {name!r} is required")
+            elif p["kind"] == "number" and _is_number(p.get("default")):
+                nums[name] = float(p["default"])
             continue
         k = p["kind"]
         num: Optional[float] = None
         if k == "number":
             try:
                 num = float(v) if not isinstance(v, bool) else None
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 num = None
             if num is None or not math.isfinite(num):
-                errors.append(f"{kind}: {name!r} must be a number, got {v!r}")
+                errors.append(f"{kind}: {name!r} must be a finite number, got {v!r}")
                 continue
+            nums[name] = num
         elif k == "expr":
             if _is_number(v):
-                num = float(v)
+                try:
+                    num = float(v)
+                except OverflowError:
+                    num = math.inf
+                if not math.isfinite(num):
+                    errors.append(f"{kind}: {name!r} must be a finite number or an expression, got {v!r}")
+                    continue
             elif isinstance(v, str):
                 try:
                     compile_expr(v)
@@ -546,6 +751,7 @@ def validate_behavior(spec: Any, schema: Optional[List[Dict[str, Any]]] = None) 
             errors.append(f"{kind}: {name!r} must be >= {p['min']}, got {v!r}")
         if num is not None and p.get("max") is not None and num > p["max"]:
             errors.append(f"{kind}: {name!r} must be <= {p['max']}, got {v!r}")
+    errors += _relation_errors(str(kind), nums)
     if errors:
         err = ValueError("; ".join(errors))
         err.errors = errors  # type: ignore[attr-defined]

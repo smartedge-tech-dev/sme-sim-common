@@ -152,6 +152,47 @@ All optional; products pass them instead of re-implementing the standard routes.
   name lists answer `{"points": [...]}` as before. `Shell.behaviorEditor({..., kinds: [...]})` limits the type
   list from the front end only (the backend list still decides on PUT).
 
+### Product interfaces
+
+What common cannot decide generically is a method common calls and the product overrides on its `BaseEngine`
+subclass, or a hook passed to `make_base_app`. Implement one only when the case applies; the defaults are generic.
+
+- `BaseEngine.dump_config(config)`: return a `dict` to control what a re-render writes (merged keeping the
+  layout) or a `str` to own the whole text (then keeping the run-time clock out of it is yours).
+- `BaseEngine.render_config_text(config, base=None, donor=None)`: override only when the text is not YAML /
+  JSON merged from config data; called for every re-render (`config_changed`, `reload` without text, device
+  edits, imports).
+- `BaseEngine.yaml_identity_keys`: list path -> identity key(s) when list items are keyed by something other
+  than `name` / `id`.
+- `BaseEngine.yaml_mask`: placeholder of masked secrets, so a masked value is never written back.
+- `BaseEngine.yaml_normalize(data)`: when coerced values or spelled-out defaults must not count as changes.
+- `BaseEngine.clock_keys_to_write(old_config, new_config) -> set`: when your product changes
+  `simulation.running` / `time_scale` itself or your import hooks rebuild the simulation block: return the keys
+  set on purpose (marks from `mark_clock_deliberate` and an import's own clock are added by common), so they are written even when equal to the run-time value (#30).
+  `mark_clock_deliberate(keys)` before the re-render still works as a call-site alternative.
+- `BaseEngine.locate_import_error(filename, located_error) -> (row, column) | None`: when your importer knows
+  which row / column of the uploaded file produced a config path (#39); `make_base_app(import_locate=...)` takes
+  precedence when given.
+- `engine.config_lock` (also `app.state.config_lock`; a reentrant `ConfigEditLock`, created by common for
+  every engine): not overridden but used. Common's read-modify-write routes (config PUT / import / save, device
+  edits, undo, behavior PUT) hold it; a product route that reads `engine.config` / `config_text`, changes it and
+  reloads must run under `async with engine.config_lock:` too, or concurrent edits overwrite each other (#42).
+- `BaseEngine.is_dirty()`: when "the configuration differs from the saved file" needs another comparison
+  (e.g. masked secrets). It only adds to `dirty`: common decides comment / formatting-only edits itself
+  (`dirty = text_edited_dirty() or is_dirty()`), so an override never needs to check `_text_edited` (#43).
+- `make_base_app(behavior_targets_hook=...)`: which points of a device take a behavior, and which types (see
+  Extension points). Raise `KeyError` when the device is unknown to the product (404); any other error is 400,
+  never 500 (#45).
+- `make_behavior(spec, ..., schema=...)`: when your product extends `BEHAVIOR_SCHEMA` (extra parameters or
+  types), pass the same list you give `make_base_app(behavior_schema=...)`; config-file behaviors are checked
+  for unknown parameters against it. A type the schema does not list is not checked (#48).
+- `make_base_app(config_errors={"locate", "hints", "extra"})`: model-level errors without a `loc`, product
+  hints, and further checks of config data (see Config text errors).
+- `make_base_app(device_capture_hook=..., device_restore_hook=...)`: run-time state of a device (simulated
+  values ...) to carry over a delete / undo, since the reload resets it.
+- `make_base_app(import_hooks=..., create_hook=..., duplicate_hook=..., simulation_hook=...)`: non-Excel
+  importers, completing new / duplicated devices, extra `POST /api/simulation` fields (see Extension points).
+
 ### Config write-back
 
 Write the result of these with `atomic_write_text`; both keep the comments outside the part they change and
@@ -164,7 +205,7 @@ fall back to rewriting more when the layout is unusual.
 - `merge_yaml_text(engine.config_text, data, keys={"devices": "device_id"}, mask="********")` returns the text of
   `data` keeping the layout of the current text: only changed nodes are rewritten, list items are aligned by the
   registered key (else `name` / `id`), masked values count as unchanged, and `yaml.safe_load(result) == data` is
-  guaranteed (plain dump as fallback). `BaseEngine` uses it wherever `config_text` is regenerated; set
+  guaranteed (plain dump as fallback, only for a base that is empty / not a YAML mapping / unparsable or an edit that cannot be verified). Anchors / aliases are kept: a change of a shared anchor edits the anchor when all uses changed alike, otherwise only the diverging alias is written out as its value. `BaseEngine` uses it wherever `config_text` is regenerated; set
   `yaml_identity_keys` / `yaml_mask` on the engine. `config_data(model)` gives the set fields of a config.
 - `default_config_path("sme-foo-sim", BUNDLED_DEMO)` returns `~/.sme-foo-sim/config.yaml` (the file used
   without `-c`), copying the bundled demo there on the first run; `user_data_dir("sme-foo-sim")` is

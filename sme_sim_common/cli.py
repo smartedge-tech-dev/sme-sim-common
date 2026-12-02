@@ -164,9 +164,28 @@ def _located_lines(e: BaseException, path: Path, model: Optional[type],
 
     from .config_errors import ConfigError, locate_errors
 
+    from .config import ConfigTextError
+    from .config_errors import LocatedError
+
     if isinstance(e, ConfigError):
         return [x.text(str(path)) for x in e.errors]
-    if not isinstance(e, (yaml.YAMLError, json.JSONDecodeError, ValidationError)):
+    # #39: file errors as one readable line (no "[Errno ..]" or codec text)
+    if isinstance(e, UnicodeDecodeError) and path.is_file():
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            raw = b""
+        return [LocatedError(f"not UTF-8 text (invalid byte 0x{e.object[e.start]:02x}); save the file as UTF-8",
+                             line=raw[:e.start].count(b"\n") + 1).text(str(path))]
+    if isinstance(e, OSError) and getattr(e, "filename", None) is not None:
+        if path.is_dir():
+            msg = "is a directory, not a config file"
+        elif not path.exists():
+            msg = "file not found"
+        else:
+            msg = f"cannot read the file: {e.strerror or e}"
+        return [LocatedError(msg).text(str(path))]
+    if not isinstance(e, (yaml.YAMLError, json.JSONDecodeError, ValidationError, ConfigTextError)):
         return None
     try:
         text: Optional[str] = path.read_text(encoding="utf-8")

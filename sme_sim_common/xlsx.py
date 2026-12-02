@@ -351,6 +351,7 @@ class XlsxSchema:
         self.export_file = export_file
         #: Rows read per sheet on import before giving up (see :data:`MAX_ROWS`; ``Sheet.max_rows`` overrides).
         self.max_rows = max_rows
+        self._row_names: Dict[Tuple[str, int], set] = {}  # (sheet, row) -> cell values of the last import
 
     # ------------------------------------------------------------ writing
 
@@ -482,8 +483,12 @@ class XlsxSchema:
 
     # ------------------------------------------------------------ reading
 
-    def read_sheet(self, ws, errors: List[str], warnings: List[str], title: Optional[str] = None) -> List[SheetRow]:
-        """Read a sheet as :class:`SheetRow` s (non-empty, non-comment rows). Conversion and required-column
+    def read_sheet(self, ws, errors: List[str], warnings: List[str], title: Optional[str] = None,
+                   extra_help: Optional[Sequence[Tuple[str, str]]] = None) -> List[SheetRow]:
+        """Read a sheet as :class:`SheetRow` s (non-empty, non-comment rows). The first row after the header is the
+        help row, skipped, when its first cell starts with ``#`` or when every other cell equals the help text of
+        its column (``extra_help``: the ``(header, help)`` pairs of dynamic columns; a column without help text
+        matches an empty cell), whatever its first cell says (sme-sim-common#41). Conversion and required-column
         errors are appended to ``errors`` (``"<sheet> row N, column 'x': reason"``) and mark the row not ok.
         A sheet with more rows than its cap (``Sheet.max_rows``, else :attr:`max_rows`) is an error; reading
         stops at the cap."""
@@ -491,6 +496,9 @@ class XlsxSchema:
         cap = sheet.max_rows if sheet.max_rows is not None else self.max_rows
         known = set(sheet.headers)
         header: Optional[Dict[int, str]] = None
+        names: Dict[int, str] = {}
+        helps = {_norm(h): str(d or "").strip() for h, d in [*sheet.columns, *(extra_help or ())]}
+        help_next = False
         out: List[SheetRow] = []
         for row_no, values in enumerate(ws.iter_rows(values_only=True), 1):
             if row_no > cap:
@@ -501,8 +509,13 @@ class XlsxSchema:
             first = next((v for v in values if not _blank(v)), None)
             if isinstance(first, str) and first.lstrip().startswith("#"):
                 continue
+            if help_next:
+                help_next = False
+                if self._is_help_row(values, names, helps):
+                    continue
             if header is None:
-                header = {}
+                header, help_next = {}, True
+                names = {i: _norm(v) for i, v in enumerate(values) if _norm(v)}
                 for i, v in enumerate(values):
                     name = _norm(v)
                     if not name:
@@ -531,6 +544,47 @@ class XlsxSchema:
                 if col not in raw:
                     errors.append(f"{sheet.title} row {row_no}, column {col!r}: required")
             out.append(SheetRow(row_no, conv, raw, ok=len(errors) == n))
+            self._row_names[(sheet.title, row_no)] = {str(v) for v in raw.values() if isinstance(v, (str, int))}
+        return out
+
+    @staticmethod
+    def _is_help_row(values: Sequence[Any], names: Dict[int, str], helps: Dict[str, str]) -> bool:
+        """Every cell but the first equals the help text of its column (blank = no help), and at least one of
+        them has help text (a row of blanks after the first cell is data)."""
+        width = max(len(values), max(names, default=-1) + 1)
+        some = False
+        for i in range(1, width):
+            want = helps.get(names[i], "") if i in names else ""
+            v = values[i] if i < len(values) else None
+            got = "" if _blank(v) else str(v).strip()
+            if got != want:
+                return False
+            some = some or bool(want)
+        return some
+
+    def _extra_help(self, base: Any) -> Dict[str, List[Tuple[str, str]]]:
+        """Help texts of the dynamic columns an export of ``base`` writes (best effort, for :meth:`read_sheet`)."""
+        if self.export_rows is None or base is None:
+            return {}
+        try:
+            res = self.export_rows(base)
+            cols = res[1] if isinstance(res, tuple) and len(res) >= 2 else None
+            return {t: [(str(h), str(d or "")) for h, d in c] for t, c in (cols or {}).items()}
+        except Exception:  # noqa: BLE001 - a product hook bug only loses the dynamic help texts
+            return {}
+
+    def _drop_owner(self, errors: List[str]) -> List[str]:
+        """``"<sheet> row N: X: message"`` -> ``"<sheet> row N: message"`` when a cell of that row is ``X`` (#39: the
+        row already names the item)."""
+        out: List[str] = []
+        for e in errors:
+            m = _ROW_RE.match(str(e))
+            names = self._row_names.get((m["sheet"], int(m["row"]))) if m else None
+            owner, sep, rest = m["message"].partition(": ") if m else ("", "", "")
+            if names and sep and rest.strip() and owner in names:
+                head = str(e)[:m.start("message")]
+                e = RowMessage(head + rest, RowError(sheet=m["sheet"], row=int(m["row"]), column=m["column"], message=rest))
+            out.append(e)
         return out
 
     def import_xlsx(self, data: bytes, base: Any = None) -> Tuple[Any, List[str]]:
@@ -547,18 +601,20 @@ class XlsxSchema:
             return None, [f"not a readable .xlsx file: {e}"]
         errors: List[str] = []
         warnings: List[str] = []
+        self._row_names = {}
         try:
             for title, s in self.sheets.items():
                 if not s.optional and title not in wb.sheetnames:
                     errors.append(f"sheet {title!r} is missing")
             if errors:
                 return None, errors
-            tables = {t: (self.read_sheet(wb[t], errors, warnings, t) if t in wb.sheetnames else [])
+            extra = self._extra_help(base)
+            tables = {t: (self.read_sheet(wb[t], errors, warnings, t, extra.get(t)) if t in wb.sheetnames else [])
                       for t in self.sheets}
             try:
                 cfg = self.build(tables, base, errors, warnings)
                 if errors:
-                    return None, errors
+                    return None, self._drop_owner(errors)
                 if isinstance(cfg, dict) and self.model is not None:
                     cfg = self.model.model_validate(cfg)
             except ValidationError as e:

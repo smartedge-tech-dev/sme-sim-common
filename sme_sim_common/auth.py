@@ -126,6 +126,17 @@ def login_page(accept_language: str, action: str, invalid: bool = False) -> str:
                               submit=s["submit"], error=error, action=html.escape(action or "/", quote=True))
 
 
+def _redirect_path(scope, path: str) -> str:
+    """Percent-encoded redirect path: the raw (still encoded) request path when the server provides it, else the
+    decoded ``path`` re-quoted (keeping ``/`` and ``%``-escapes that are already valid). Never emits non-ASCII."""
+    raw = scope.get("raw_path")
+    if raw:
+        encoded = raw.decode("latin-1").split("?", 1)[0]
+    else:
+        encoded = quote(path, safe="/%:@!$&'()*+,;=-._~")
+    return quote(scope.get("root_path", ""), safe="/%:@!$&'()*+,;=-._~") + encoded
+
+
 class TokenAuthMiddleware:
     """Pure ASGI middleware requiring ``token`` on every ``http`` / ``websocket`` request except ``GET /healthz``
     (``lifespan`` passes through). ``cookie_name`` defaults to ``sme_sim_token_<port>`` (browsers share cookies
@@ -145,6 +156,9 @@ class TokenAuthMiddleware:
     def _ok(self, value: Optional[str]) -> bool:
         return value is not None and hmac.compare_digest(value.encode("utf-8"), self._token)
 
+    def _ok_bytes(self, value: bytes) -> bool:
+        return hmac.compare_digest(value, self._token)
+
     def cookie_name(self, scope) -> str:
         if self._cookie_name:
             return self._cookie_name
@@ -153,8 +167,14 @@ class TokenAuthMiddleware:
 
     def _authorized(self, scope, headers: dict) -> bool:
         auth = headers.get("authorization", "")
-        if auth[:7].lower() == "bearer " and self._ok(auth[7:].strip()):
-            return True
+        if auth[:7].lower() == "bearer ":
+            # _headers decodes as latin-1 (a lossless byte mapping); recover the raw bytes so a UTF-8 token matches
+            try:
+                raw = auth[7:].strip().encode("latin-1")
+            except UnicodeEncodeError:
+                raw = b""
+            if raw and self._ok_bytes(raw):
+                return True
         if "cookie" in headers:
             jar: SimpleCookie = SimpleCookie()
             try:
@@ -207,7 +227,7 @@ class TokenAuthMiddleware:
         if given and method in ("GET", "HEAD"):
             if self._ok(given[-1]):
                 rest = urlencode([(k, v) for k, v in pairs if k != "token"])
-                location = (scope.get("root_path", "") + path) + (f"?{rest}" if rest else "")
+                location = _redirect_path(scope, path) + (f"?{rest}" if rest else "")
                 cookie = f"{self.cookie_name(scope)}={quote(given[-1], safe='')}; HttpOnly; SameSite=Strict; Path=/"
                 await self._send(send, 302, b"", "text/plain; charset=utf-8",
                                  [(b"location", location.encode("latin-1")), (b"set-cookie", cookie.encode("utf-8")),

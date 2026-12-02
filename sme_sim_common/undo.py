@@ -1,9 +1,10 @@
 """Server-side undo entries for destructive web actions (1.4 C).
 
 :class:`UndoStore` keeps the last :data:`UNDO_MAX` entries for :data:`UNDO_TTL` seconds. An entry is an async (or
-sync) ``restore()`` callable; ``POST /api/undo/{token}`` (see :func:`sme_sim_common.web.make_base_app`) takes the
-entry out of the store (a token works once) and runs it. ``restore`` may raise :class:`UndoConflict` when the entry
-no longer applies (409); an unknown or expired token is 404. Its dict result is merged into the response.
+sync) ``restore()`` callable; ``POST /api/undo/{token}`` (see :func:`sme_sim_common.web.make_base_app`) runs the
+entry and drops it once it succeeded or raised :class:`UndoConflict` (the entry no longer applies, 409); any other
+failure keeps the token for a retry (sme-sim-common#44). An unknown, used or expired token is 404. Its dict result
+is merged into the response.
 
 The store holds unmasked configuration text: tokens are random (``secrets.token_urlsafe``) and entries never leave
 the server; responses carry only the token under the field name ``undo``.
@@ -54,6 +55,12 @@ class UndoStore:
         """Remove and return ``(what, restore)``; ``None`` when the token is unknown, used or expired."""
         self._prune()
         entry = self._entries.pop(token, None)
+        return None if entry is None else (entry[1], entry[2])
+
+    def peek(self, token: str) -> Optional[Tuple[str, Callable[[], Any]]]:
+        """Return ``(what, restore)`` without removing it; ``None`` when the token is unknown, used or expired."""
+        self._prune()
+        entry = self._entries.get(token)
         return None if entry is None else (entry[1], entry[2])
 
     def discard(self, token: str) -> None:

@@ -127,8 +127,8 @@ def test_model_level_error_located_by_hook_and_unlocated_without():
 
     errs = locate_errors(exc, text, locate=locate, hints=hints,
                          extra=lambda data: ["device 'clash' overlaps another device", "device 'a' is lonely"])
-    assert [(e.path, e.line, e.hint) for e in errs] == [("devices[clash]", 3, "move it"),
-                                                       ("devices[a]", 2, None)]
+    assert [(e.path, e.line, e.hint) for e in errs] == [("devices[a]", 2, None),
+                                                       ("devices[clash]", 3, "move it")]  # by line (#39)
 
 
 def test_config_error_and_format_errors(tmp_path):
@@ -232,3 +232,79 @@ def test_cli_validate_located_lines(tmp_path, capsys):
     f.write_text("a: [\n", encoding="utf-8")
     assert cli.run_validate([str(f)], prog="x", load=lambda p: load_file_checked(p, Cfg)) == 2
     assert f"{f}:2:" in capsys.readouterr().err
+
+
+# ---- #39: errors sorted by line, repeated owner prefix dropped
+
+class TDev(StrictModel):
+    name: str
+    template: Optional[str] = None
+    n: int = 0
+
+    @model_validator(mode="after")
+    def _tpl(self):
+        if self.template:
+            raise ValueError(f"{self.name}: unknown template {self.template!r}")
+        return self
+
+
+class TCfg(StrictModel):
+    devices: List[TDev] = []
+
+
+TTEXT = "devices:\n  - name: aa\n    n: x\n  - name: zz\n    template: nope\n  - name: bb\n    n: y\n"
+
+
+def _hooks():
+    # appended after the pydantic errors, but located on line 2 (device aa); one more without any line
+    return {"locate": lambda m, d: ("devices", 0) if m.startswith("aa:") else None,
+            "extra": lambda d: ["aa: late problem", "no place for this"]}
+
+
+def test_locate_errors_sorted_by_line_no_line_last():
+    with pytest.raises(ValidationError) as ei:
+        parse_text(TTEXT, TCfg)
+    errs = locate_errors(ei.value, TTEXT, model=TCfg, **_hooks())
+    assert [e.line for e in errs] == [2, 3, 4, 7, None]
+    assert errs[0].message == "late problem"  # the extra error located on line 2 moved up
+    assert errs[-1].message == "no place for this"
+
+
+def test_owner_prefix_dropped_only_when_duplicate():
+    with pytest.raises(ValidationError) as ei:
+        parse_text(TTEXT, TCfg)
+    errs = locate_errors(ei.value, TTEXT, model=TCfg)
+    tpl = next(e for e in errs if "template" in e.message)
+    assert tpl.path == "devices[zz]" and tpl.message == "unknown template 'nope'"
+    assert tpl.text() == "line 4: devices[zz]: unknown template 'nope'"
+    assert LocatedError("other: boom", path="devices[zz]").message == "other: boom"
+    assert LocatedError("zz: boom", path="devices[zz].n").message == "zz: boom"
+    assert LocatedError("zz: ", path="devices[zz]").message == "zz: "
+    assert LocatedError("zzz: boom", path="devices[zz]").message == "zzz: boom"
+
+
+def test_config_error_sorts_its_errors():
+    e = ConfigError([LocatedError("c"), LocatedError("b", line=9), LocatedError("a", line=2),
+                     LocatedError("d", line=9)])
+    assert [x.message for x in e.errors] == ["a", "b", "d", "c"]
+
+
+def test_web_put_config_sorted_and_owner_once(tmp_path):
+    engine = Engine(parse_text(YAML, Config), config_text=YAML, config_path=tmp_path / "site.yaml")
+    app = make_base_app(engine, title="T", config_model=TCfg, config_errors=_hooks())
+    with TestClient(app) as c:
+        body = c.put("/api/config", content=TTEXT).json()
+    assert body["errors"][0].startswith("line 2: ") and body["errors"][-1] == "no place for this"
+    assert [d.get("line") for d in body["error_details"]] == [2, 3, 4, 7, None]
+    assert "devices[zz]: unknown template 'nope'" in body["error"] and "zz: unknown" not in body["error"]
+
+
+def test_cli_validate_sorted_and_owner_once(tmp_path, capsys):
+    f = tmp_path / "c.yaml"
+    f.write_text(TTEXT, encoding="utf-8")
+    assert cli.run_validate([str(f)], prog="x", load=lambda p: parse_text(p.read_text(encoding="utf-8"), TCfg),
+                            config_model=TCfg, config_errors=_hooks()) == 2
+    err = capsys.readouterr().err.splitlines()
+    body = [x[len(str(f)) + 1:] for x in err if x.startswith(str(f) + ":")]
+    assert [x.split(":")[0] for x in body[-5:-1]] == ["2", "3", "4", "7"] and body[-1].endswith("no place for this")
+    assert f"{f}:4: devices[zz]: unknown template 'nope'" in err

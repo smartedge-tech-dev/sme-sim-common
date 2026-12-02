@@ -236,7 +236,7 @@ def test_masked_put_reloads_from_model(tmp_path):
 def test_fallbacks_dump_plain_yaml():
     new = {"a": 1, "b": [1, 2]}
     plain = yaml.safe_dump(new, allow_unicode=True, sort_keys=False)
-    for base in (None, "", "   \n", '{"a": 0}', "a: [unclosed\n", "- just\n- a list\n"):
+    for base in (None, "", "   \n", "a: [unclosed\n", "- just\n- a list\n"):  # a JSON base stays JSON (#29)
         assert merge_yaml_text(base, new) == plain
 
 
@@ -403,3 +403,306 @@ def test_save_keeps_crlf_and_bom_of_the_file(tmp_path):
     new = tmp_path / "new.yaml"
     write_config_text(new, "a: 1\n")
     assert new.read_bytes() == b"a: 1\n"
+
+
+def test_donor_item_copied_as_written_only_when_equal():
+    """#28: a list item that comes back is copied from ``donor`` with its comments; a changed one is dumped."""
+    base = "devices:\n    - name: a\n      unit: 1\n"
+    donor = "devices:\n  # the b meter\n  - name: b  # note\n    unit: 2\n  - name: a\n    unit: 1\n"
+    out = merge_yaml_text(base, {"devices": [{"name": "b", "unit": 2}, {"name": "a", "unit": 1}]}, donor=donor)
+    assert out == "devices:\n    # the b meter\n    - name: b  # note\n      unit: 2\n    - name: a\n      unit: 1\n"
+    out = merge_yaml_text(base, {"devices": [{"name": "b", "unit": 3}, {"name": "a", "unit": 1}]}, donor=donor)
+    assert "note" not in out and yaml.safe_load(out)["devices"][0] == {"name": "b", "unit": 3}
+    assert merge_yaml_text(base, {"devices": [{"name": "a", "unit": 1}, {"name": "b", "unit": 2}]},
+                           donor="not: [yaml") .startswith("devices:")
+
+
+def _typed_eq(a, b):
+    from sme_sim_common.yaml_merge import _eq
+    return _eq(a, b)
+
+
+def test_type_changes_written_back():  # sme-sim-common#32
+    base = "# head\na: 1   # keep\nb: 2.0\nc: true\n"
+    for new in ({"a": 1.0, "b": 2.0, "c": True}, {"a": True, "b": 2.0, "c": True},
+                {"a": 1, "b": 2, "c": True}, {"a": 1, "b": 2.0, "c": 1}):
+        out = merge_yaml_text(base, new)
+        assert _typed_eq(yaml.safe_load(out), new), (new, out)
+        assert out.startswith("# head\na: ") and "# keep" in out
+    assert merge_yaml_text(base, {"a": 1.0, "b": 2.0, "c": True}) == "# head\na: 1.0   # keep\nb: 2.0\nc: true\n"
+
+
+def test_nested_type_changes_written_back():  # sme-sim-common#32
+    base = "x:\n  y: 1  # c1\n  z: [1, 2]\nl:\n  - v: 0  # c2\n"
+    new = {"x": {"y": 1.0, "z": [1, True]}, "l": [{"v": False}]}
+    out = merge_yaml_text(base, new)
+    assert _typed_eq(yaml.safe_load(out), new)
+    assert out == "x:\n  y: 1.0  # c1\n  z: [1, true]\nl:\n  - v: false  # c2\n"
+    # unchanged including types: the text is returned as is
+    assert merge_yaml_text(base, yaml.safe_load(base)) == base
+
+
+def test_scalar_list_item_removed_keeps_comments():  # sme-sim-common#33 case 1
+    base = "ports:\n  - 1  # one\n  # about two\n  - 2  # two\n  - 3  # three\nstates: [a, b]\n"
+    assert merge_yaml_text(base, {"ports": [1, 3], "states": ["a", "b"]}) == \
+        "ports:\n  - 1  # one\n  - 3  # three\nstates: [a, b]\n"
+    # removal + insertion elsewhere: the untouched items keep their comments
+    out = merge_yaml_text(base, {"ports": [0, 1, 3], "states": ["a", "b"]})
+    assert out == "ports:\n  - 0\n  - 1  # one\n  - 3  # three\nstates: [a, b]\n"
+    # type-aware: 1.0 is not the item 1
+    out = merge_yaml_text(base, {"ports": [1.0, 3], "states": ["a", "b"]})
+    assert _typed_eq(yaml.safe_load(out)["ports"], [1.0, 3]) and "- 3  # three" in out
+
+
+def test_reordered_scalar_list_moves_comments():  # sme-sim-common#33
+    base = "ports:\n  - 1  # one\n  - 2  # two\n  - 3  # three\n"
+    assert merge_yaml_text(base, {"ports": [3, 1, 2]}) == "ports:\n  - 3  # three\n  - 1  # one\n  - 2  # two\n"
+
+
+REORDER = """items:
+  # i1 c
+  - name: x  # x c
+    v: 1
+    # x trailer
+  # lead y
+  - name: y  # y c
+    v: 2
+  - name: z
+    v: 3
+flow:  # flow c
+  - 1
+"""
+
+
+def test_reordered_identity_list_moves_item_text():  # sme-sim-common#33 case 2
+    x, y, z = {"name": "x", "v": 1}, {"name": "y", "v": 2}, {"name": "z", "v": 3}
+    out = merge_yaml_text(REORDER, {"items": [y, z, x], "flow": [1]})
+    assert out == """items:
+  # lead y
+  - name: y  # y c
+    v: 2
+  - name: z
+    v: 3
+  # i1 c
+  - name: x  # x c
+    v: 1
+    # x trailer
+flow:  # flow c
+  - 1
+"""
+    # moved and edited at the same time (a nested change inside the moved item)
+    out = merge_yaml_text(REORDER, {"items": [z, {"name": "x", "v": 1.5}, y], "flow": [1]})
+    assert _typed_eq(yaml.safe_load(out), {"items": [z, {"name": "x", "v": 1.5}, y], "flow": [1]})
+    for c in ("# i1 c", "# x c", "# x trailer", "# lead y", "# y c", "# flow c"):
+        assert c in out
+    assert "  - name: x  # x c\n    v: 1.5\n" in out
+
+
+def test_renamed_identity_key_keeps_item_text():  # sme-sim-common#33 case 3
+    base = "objects:\n  # analog value 1\n  - name: AV1  # main\n    unit: 1\n  - name: AV2\n    unit: 2\n"
+    out = merge_yaml_text(base, {"objects": [{"name": "AV1x", "unit": 1}, {"name": "AV2", "unit": 2}]})
+    assert out == "objects:\n  # analog value 1\n  - name: AV1x  # main\n    unit: 1\n  - name: AV2\n    unit: 2\n"
+    # registered key, rename + other edit in the same item
+    out = merge_yaml_text(base, {"objects": [{"name": "AV1x", "unit": 7}, {"name": "AV2", "unit": 2}]},
+                          {"objects": "name"})
+    assert out == "objects:\n  # analog value 1\n  - name: AV1x  # main\n    unit: 7\n  - name: AV2\n    unit: 2\n"
+    # one item gone, a new one somewhere else: not a rename
+    out = merge_yaml_text(base, {"objects": [{"name": "AV2", "unit": 2}, {"name": "AV3", "unit": 3}]})
+    assert "AV1" not in out and "# analog value 1" not in out and out.startswith("objects:\n  - name: AV2\n")
+
+
+_OBJS = ("objects:\n  # c1\n  - name: AV1  # m1\n    unit: 1\n    kind: a\n"
+         "  # c2\n  - name: AV2  # m2\n    unit: 2\n    kind: b\n")
+
+
+def _av(name, unit, kind):
+    return {"name": name, "unit": unit, "kind": kind}
+
+
+def test_renamed_item_paired_by_similarity():  # sme-sim-common#33: rename + insert / remove / move
+    new = {"objects": [_av("AV1x", 1, "a"), _av("NEW", 9, "z"), _av("AV2", 2, "b")]}
+    out = merge_yaml_text(_OBJS, new)
+    assert _typed_eq(yaml.safe_load(out), new)
+    assert out.startswith("objects:\n  # c1\n  - name: AV1x  # m1\n    unit: 1\n") and "# c2\n  - name: AV2  # m2" in out
+    new = {"objects": [_av("AV2x", 2, "b")]}  # rename + remove
+    assert merge_yaml_text(_OBJS, new) == "objects:\n  # c2\n  - name: AV2x  # m2\n    unit: 2\n    kind: b\n"
+    base = _OBJS + "  - name: AV3\n    unit: 3\n    kind: c\n"
+    new = {"objects": [_av("AV3", 3, "c"), _av("AV1", 1, "a"), _av("AV2x", 2, "b")]}  # rename + move
+    out = merge_yaml_text(base, new)
+    assert _typed_eq(yaml.safe_load(out), new) and "  # c2\n  - name: AV2x  # m2\n" in out and "# c1" in out
+    # registered key; half of the other keys equal is not enough: a remove + an insert
+    new = {"objects": [_av("Z", 1, "q"), _av("NEW", 9, "z"), _av("AV2", 2, "b")]}
+    out = merge_yaml_text(_OBJS, new, {"objects": "name"})
+    assert "# m1" not in out and "# c1" not in out and "# m2" in out
+
+
+def test_duplicated_identity_keys_match_unique_ones_by_identity():  # sme-sim-common#33
+    base = ("objects:\n  # first\n  - name: A\n    unit: 1\n    kind: x\n  # second\n  - name: A\n    unit: 2\n"
+            "    kind: y\n  # bee\n  - name: B  # b\n    unit: 3\n    kind: z\n")
+    new = {"objects": [_av("B", 4, "z"), _av("A", 1, "x"), _av("A", 5, "y")]}
+    out = merge_yaml_text(base, new)
+    assert out == ("objects:\n  # bee\n  - name: B  # b\n    unit: 4\n    kind: z\n  # first\n  - name: A\n"
+                   "    unit: 1\n    kind: x\n  # second\n  - name: A\n    unit: 5\n    kind: y\n")
+    # the duplicated ones are matched by similarity: the second A edited, the first renamed
+    new = {"objects": [_av("R", 1, "x"), _av("A", 9, "y"), _av("B", 3, "z")]}
+    out = merge_yaml_text(base, new)
+    assert _typed_eq(yaml.safe_load(out), new)
+    assert "  # first\n  - name: R\n" in out and "  # second\n  - name: A\n    unit: 9\n" in out
+
+
+def test_equal_values_keep_their_order():  # sme-sim-common#33
+    base = "xs:\n  - 1  # one-a\n  - 2\n  - 1  # one-b\n"
+    assert merge_yaml_text(base, {"xs": [2, 1, 1]}) == "xs:\n  - 2\n  - 1  # one-a\n  - 1  # one-b\n"
+    assert merge_yaml_text(base, {"xs": [1, 1, 2]}) == "xs:\n  - 1  # one-a\n  - 1  # one-b\n  - 2\n"
+    assert merge_yaml_text(base, {"xs": [1, 3, 2, 1]}) == "xs:\n  - 1  # one-a\n  - 3\n  - 2\n  - 1  # one-b\n"
+    base = "xs:\n  - 1  # one-a\n  - 9\n  - 1  # one-b\n"
+    assert merge_yaml_text(base, {"xs": [9, 1, 1]}) == "xs:\n  - 9\n  - 1  # one-a\n  - 1  # one-b\n"
+
+
+def test_self_referencing_and_shared_anchors():  # sme-sim-common#33: recursion guard
+    from sme_sim_common.yaml_merge import _eq
+    cyc = "a: &a\n  x: 1\n  self: *a\nb: 2  # bee\n"
+    d1, d2 = yaml.safe_load(cyc), yaml.safe_load(cyc)
+    assert _eq(d1, d2) and merge_yaml_text(cyc, d2) == cyc
+    d2["b"] = 3
+    assert not _eq(d1, d2) and merge_yaml_text(cyc, d2) == "a: &a\n  x: 1\n  self: *a\nb: 3  # bee\n"
+    d2 = yaml.safe_load(cyc)
+    d2["a"]["x"] = 5
+    out = merge_yaml_text(cyc, d2)
+    assert out == "a: &a\n  x: 5\n  self: *a\nb: 2  # bee\n" and _eq(yaml.safe_load(out), d2)
+    assert merge_yaml_text(cyc, d2, mask="***") == out
+    shared = "base: &b\n  port: 1  # p\nx: *b\nl:\n  - *b\ny: 2  # why\n"
+    same = {"base": {"port": 7}, "x": {"port": 7}, "l": [{"port": 7}], "y": 2}
+    out = merge_yaml_text(shared, same)  # #40: the anchor is edited, every alias (also the list item) stays
+    assert out == "base: &b\n  port: 7  # p\nx: *b\nl:\n  - *b\ny: 2  # why\n"
+    apart = {"base": {"port": 1}, "x": {"port": 7}, "l": [{"port": 8}], "y": 2}
+    out = merge_yaml_text(shared, apart)
+    assert out == "base: &b\n  port: 1  # p\nx:\n  port: 7\nl:\n  - port: 8\ny: 2  # why\n"
+
+
+# ---- sme-sim-common#40: shared anchors are edited in place
+
+ANCHORED = """# top
+devices:
+  - name: A  # a
+    unit_id: 1
+    params: &p {voltage_v: 230}
+    template: power_meter
+  # dev B
+  - name: B
+    unit_id: 2
+    template: power_meter
+    params: *p
+"""
+
+
+def _no_dump(monkeypatch):
+    from sme_sim_common import yaml_merge
+
+    def boom(_data):
+        raise AssertionError("whole-document dump")
+    monkeypatch.setattr(yaml_merge, "_dump", boom)
+
+
+def _check(base, data):
+    out = merge_yaml_text(base, data)
+    assert _typed_eq(yaml.safe_load(out), data)
+    return out
+
+
+def test_anchor_changed_for_one_use_detaches_the_others(monkeypatch):  # the issue's reproduction
+    _no_dump(monkeypatch)
+    data = yaml.safe_load(ANCHORED)
+    data["devices"][0]["params"] = {"voltage_v": 240}
+    out = _check(ANCHORED, data)
+    assert out == ANCHORED.replace("230", "240").replace("params: *p", "params:\n      voltage_v: 230")
+    loaded = yaml.safe_load(out)
+    assert loaded["devices"][0]["params"]["voltage_v"] == 240 and loaded["devices"][1]["params"]["voltage_v"] == 230
+
+
+def test_anchor_changed_for_every_use_edits_the_anchor(monkeypatch):
+    _no_dump(monkeypatch)
+    data = yaml.safe_load(ANCHORED)
+    data["devices"][0]["params"]["voltage_v"] = 240  # the shared dict: both uses change
+    assert _check(ANCHORED, data) == ANCHORED.replace("230", "240")
+
+
+def test_alias_use_diverging_is_written_out(monkeypatch):
+    _no_dump(monkeypatch)
+    data = yaml.safe_load(ANCHORED)
+    data["devices"][1]["params"] = {"voltage_v": 240}
+    assert _check(ANCHORED, data) == ANCHORED.replace("params: *p", "params:\n      voltage_v: 240")
+
+
+def test_anchor_owner_removed_or_moved_after_its_alias(monkeypatch):
+    _no_dump(monkeypatch)
+    data = yaml.safe_load(ANCHORED)
+    del data["devices"][0]
+    out = _check(ANCHORED, data)
+    assert "# top" in out and "# dev B" in out and "*p" not in out and "# a" not in out
+    data = yaml.safe_load(ANCHORED)
+    data["devices"].reverse()
+    out = _check(ANCHORED, data)
+    assert "# top" in out and "# dev B" in out and "  - name: A  # a" in out and "*p" not in out
+
+
+def test_anchored_scalar_keeps_its_anchor(monkeypatch):
+    _no_dump(monkeypatch)
+    base = "t: &t 5  # t\nu: *t\n"
+    assert _check(base, {"t": 6, "u": 5}) == "t: &t 6  # t\nu: 5\n"
+    assert _check(base, {"t": 6, "u": 6}) == "t: &t 6  # t\nu: *t\n"
+    assert _check(base, {"t": 5, "u": 6}) == "t: &t 5  # t\nu: 6\n"
+
+
+MERGED = "base: &base\n  a: 1  # a\n  b: 2\ndev:  # d\n  <<: *base\n  b: 3  # bb\nz: 1  # z\n"
+
+
+def test_merge_key_kept(monkeypatch):
+    _no_dump(monkeypatch)
+    data = yaml.safe_load(MERGED)
+    data["dev"]["b"] = 4  # the override changed
+    assert _check(MERGED, data) == MERGED.replace("b: 3", "b: 4")
+    data = yaml.safe_load(MERGED)
+    data["dev"]["a"] = 7  # an inherited value changed: becomes an explicit entry
+    assert _check(MERGED, data) == MERGED.replace("  b: 3  # bb\n", "  b: 3  # bb\n  a: 7\n")
+    data = yaml.safe_load(MERGED)
+    data["base"]["a"] = data["dev"]["a"] = 5  # the base changed for every use
+    assert _check(MERGED, data) == MERGED.replace("a: 1", "a: 5")
+    data = yaml.safe_load(MERGED)
+    data["base"]["a"] = 5  # the base changed, dev keeps the old values: its source is written out
+    out = _check(MERGED, data)
+    assert out == MERGED.replace("a: 1", "a: 5").replace("<<: *base", "<<:\n    a: 1\n    b: 2")
+    data = yaml.safe_load(MERGED)
+    del data["dev"]["a"]  # an inherited key removed
+    assert _check(MERGED, data) == MERGED.replace("<<: *base", "<<: {}")
+
+
+ALIAS_ITEMS = ("base: &b {port: 1}  # base\nc: &c 3\nl:\n  # one\n  - *b  # alias b\n  # two\n  - x: 2\n"
+               "  # three\n  - *c\ny: 2  # why\n")
+
+
+def test_alias_list_items_are_located(monkeypatch):  # sme-sim-common#40: `- *b` items keep their text
+    _no_dump(monkeypatch)
+    data = yaml.safe_load(ALIAS_ITEMS)
+    data["l"].reverse()
+    assert _check(ALIAS_ITEMS, data) == ("base: &b {port: 1}  # base\nc: &c 3\nl:\n  # three\n  - *c\n  # two\n"
+                                         "  - x: 2\n  # one\n  - *b  # alias b\ny: 2  # why\n")
+    data = yaml.safe_load(ALIAS_ITEMS)
+    del data["l"][1]
+    assert _check(ALIAS_ITEMS, data) == ALIAS_ITEMS.replace("  # two\n  - x: 2\n", "")
+    data = yaml.safe_load(ALIAS_ITEMS)
+    del data["l"][0]
+    assert _check(ALIAS_ITEMS, data) == ALIAS_ITEMS.replace("  # one\n  - *b  # alias b\n", "")
+    data = yaml.safe_load(ALIAS_ITEMS)
+    data["l"].insert(1, {"x": 9})
+    assert _check(ALIAS_ITEMS, data) == ALIAS_ITEMS.replace("  # two\n", "  - x: 9\n  # two\n")
+    data = yaml.safe_load(ALIAS_ITEMS)
+    data["l"][0] = {"port": 5}  # the alias item diverges
+    assert _check(ALIAS_ITEMS, data) == ALIAS_ITEMS.replace("- *b", "- port: 5")
+    data = yaml.safe_load(ALIAS_ITEMS)
+    data["base"]["port"] = 5  # the anchor changes for every use
+    assert _check(ALIAS_ITEMS, data) == ALIAS_ITEMS.replace("port: 1", "port: 5")
+    data = yaml.safe_load(ALIAS_ITEMS)
+    data["l"] = [data["l"][2], {"x": 2, "z": 1}, data["l"][0]]  # alias items moved around a replaced item
+    assert _check(ALIAS_ITEMS, data) == ("base: &b {port: 1}  # base\nc: &c 3\nl:\n  # three\n  - *c\n"
+                                         "  - x: 2\n    z: 1\n  # one\n  - *b  # alias b\ny: 2  # why\n")

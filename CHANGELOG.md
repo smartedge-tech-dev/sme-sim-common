@@ -4,7 +4,122 @@ All notable changes to sme-sim-common are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [2.0.0rc1] - 2026-12-02
+
+Major version: products' released versions depend on `sme-sim-common<2`, so they never pick up this release.
+Products now pin the exact common version (`==X.Y.Z`; release candidates first, `==X.Y.ZrcN`).
+
+### Breaking
+- `POST /api/simulation`: `running` must be a JSON boolean and `time_scale` a JSON number (`"false"`, `0`, `1`,
+  `"5"` are 400) (#38).
+- A key given twice in YAML or JSON is an error with its line (HTTP 400, `load_file` / `validate`); merge-key
+  (`<<`) overrides are still allowed (#39).
+- `PUT /api/config` with an empty, blank or comment-only text is 400 and the config is kept (#38).
+- An import whose extension is neither `.xlsx` nor a registered import hook is 400 "unsupported file type" (#38).
+- Behavior PUT rejects unknown parameters, non-finite numbers, `sine.period <= 0` and `min > max` with 400 (#37).
+- A `.json` config text that has no JSON form (non-string keys, NaN, infinity) is refused with 400 / `ValueError`
+  instead of being written as YAML (#29).
+- `make_behavior` (config load) rejects unknown behavior parameters, with a did-you-mean hint: a config file
+  with stray behavior keys no longer loads (#48).
+- `default_config_path` / `user_data_dir` raise `OSError` (was `RuntimeError`) when the home directory cannot be
+  determined, as documented (#47).
+- `BaseEngine.is_dirty()` no longer includes the text-edited state; `dirty` is `text_edited_dirty() or
+  is_dirty()` (#43).
+
+### Added
+- Product interfaces: what common cannot decide for every product is an overridable method common calls, listed
+  in README "Product interfaces". New: `BaseEngine.clock_keys_to_write(old_config, new_config)` (simulation keys
+  written even when equal to the run-time value, #30) and `BaseEngine.locate_import_error(filename, error)`
+  (row / column of an import apply error, #39; the `make_base_app(import_locate=...)` parameter still wins).
+- `load_yaml` / `DuplicateKeyError` / `ConfigTextError` (#39); `BaseEngine.mark_clock_deliberate(keys)` (#30).
+- `merge_yaml_text(..., donor=text)` and `BaseEngine.render_config_text(..., donor=text)`: a list item that is
+  inserted and equals an item of a block list of the older `donor` text is copied from there as written, with its
+  comment lines, instead of being dumped.
+- Config edit lock (#42): `engine.config_lock` / `app.state.config_lock` (`ConfigEditLock`, task-reentrant;
+  `engine_config_lock(engine)` for engines that are not a `BaseEngine`). Common holds it on every route that reads,
+  changes and reloads the config.
+- `BaseEngine.text_edited_dirty()` (#43), `UndoStore.peek()` (#44), `make_behavior(..., schema=)` /
+  `check_behavior_values(spec, schema)`: unknown parameters are checked against the product's behavior schema (#48).
+
+### Changed
+- Release workflow: after the PyPI upload it waits (up to 10 min) until `pip` sees the new version before it
+  creates the GitHub release, so products are told about a release only once it can be installed (#35).
+
+### Fixed
+- Undo of a device delete lost the comments of that device (#28). With nothing changed since the delete, the undo
+  now restores the configuration text from before the delete byte for byte (as the import undo does); after other
+  edits the device is re-inserted at its old position from its old lines (`donor`), and the other edits are kept.
+  A product that overrides `render_config_text` without a `donor` parameter keeps working (it is only passed when
+  accepted); its re-inserted device is then dumped as before.
+- A `.json` config file stays JSON (#29): `merge_yaml_text` re-serializes a JSON base as JSON (key order, indent,
+  `\uXXXX` escaping, final newline of the base); YAML put, imported or reloaded for a `.json` config is converted
+  to JSON when accepted; `write_config_text` converts or refuses for a `.json` path.
+- Run / pause and `time_scale` set from the UI no longer reach the config file (#30): re-rendered text keeps the
+  `simulation` block as written, the run-time record is reset by user texts and deliberate config changes (also
+  in `regen_text`'s merge fallback), and an import's own clock values are written. Pause and scale still survive
+  device edits and undo (#17). A `dump_config` returning a `str` owns the whole text, clock included.
+- A comment- or formatting-only `PUT /api/config` no longer drops the saved text; putting the original text back
+  clears the unsaved-changes flag (#31).
+- `merge_yaml_text` writes back a change of type alone (`1` → `1.0` / `true`, at any depth); change detection and
+  the round-trip check compare types (#32).
+- `merge_yaml_text` keeps comments when a list item is removed (also from scalar lists), when a list is reordered
+  (items move with their comment lines), and when an item's identity key changes (paired with the old item by
+  position or by similarity, also next to inserts / removes); duplicated identity keys and identical items keep
+  their own text; self-referencing anchors no longer recurse endlessly (#33).
+- The `?token=` redirect re-encodes its target from the raw request path: non-ASCII paths no longer give 500,
+  `%3F` / `%20` no longer change or break the target (#34).
+- Expression evaluation is bounded (#36): integer results ≤ 10000 bits, str / list / tuple ≤ 10000 items,
+  expressions ≤ 4096 characters; `**`, `*`, `+`, `%`, `sum`, `round` are guarded. Constant cases such as
+  `9**9**9` are 400 at validation; run-time cases such as `t**t**t` raise `ExpressionError` at once instead of
+  hanging the process.
+- Behavior PUT validates the whole spec before applying anything; a 500 can no longer leave a change applied (#37).
+- Non-UTF-8 bodies of `PUT /api/config` / `PUT /api/devices/{device}/config` are 400 naming the line (#38).
+- Located errors (#39): whole-config errors of a device config PUT, import apply failures (`error_details` with
+  the file name, path / line, and row / column from the product), `validate` file errors (directory, missing,
+  non-UTF-8), duplicate keys and a non-mapping top level (`ConfigTextError`, names the actual type). Errors of
+  `PUT /api/config`, `validate` and import are sorted by line (no line last; Excel errors stay in row order), and a
+  leading `<owner>: ` is dropped when the path or the Excel row already names that owner
+  (`devices[zz]: unknown template`).
+- `read_sheet` skips the help row only when every cell except the first equals that column's help text (dynamic
+  columns included); the first cell no longer matters, so a cleared / rewritten first cell no longer imports the
+  help row as data (#41).
+- `merge_yaml_text` keeps YAML anchors and aliases: a changed shared anchor is edited in place (or only the alias
+  that diverges is written out), merge keys (`<<: *base`) are kept, and alias list items (`- *name`) move, go and
+  stay with their comments, instead of the whole document or list being rewritten (#40).
+- Concurrent config edits (device create / duplicate / delete / config PUT, `PUT /api/config`, save, import,
+  `/api/simulation`, undo, behavior PUT) no longer overwrite each other (#42).
+- A comment-only `PUT /api/config` is dirty again in products that override `is_dirty()` (#43).
+- `POST /api/undo/{token}` uses up the token only on success or conflict (409); other failures keep it for a
+  retry (#44).
+- An error of `behavior_targets_hook` is 404 (`KeyError`) or 400 (others) instead of 500 (#45).
+- `TokenAuthMiddleware` accepts non-ASCII Bearer tokens (raw header bytes compared, like cookie / query) (#46).
+- Unknown behavior / template parameter errors carry a did-you-mean hint (#48).
+- `merge_yaml_text` edits flow mappings / flow sequences entry by entry (delete, insert, change, reorder),
+  keeping brackets, spacing, quoting, comments and anchors (also `<<:`, `? key`, alias keys), instead of re-dumping
+  the whole flow node (#50).
+
+### Product integration
+- Pin `sme-sim-common==2.0.0rc1` for acceptance, then `==2.0.0`.
+- `.json` config files (#29): save through `write_config_text` (it converts YAML to JSON for a `.json` path and
+  refuses text with no JSON form). A product with its own save path (sme-ocpp-sim `write_back_checked`) must call
+  it or do the same check.
+- Run-time clock (#30): if the product changes `simulation.running` / `time_scale` itself, or its import hooks
+  rebuild the simulation block, override `BaseEngine.clock_keys_to_write` (return only your own keys).
+- Comment-only edits (#31, #43): `PUT /api/config` calls `BaseEngine.mark_text_edited()`; common decides the
+  text-edited part of `dirty`. An `is_dirty` override only adds product reasons (e.g. masked secrets) and need not
+  check `_text_edited`.
+- Config edit lock (#42): wrap every own route that reads, changes and reloads the config (including product
+  replacements of common routes) in `async with engine.config_lock:`. sme-ocpp-sim: `behavior_apply` uses it
+  instead of `_behavior_lock`.
+- `behavior_targets_hook` (#45): raise `KeyError` for a device unknown to the product (404).
+- Behavior schema (#48): a product that extends `BEHAVIOR_SCHEMA` passes the same list to `make_behavior(...,
+  schema=)` as to `create_app(behavior_schema=)`.
+- Excel import errors (#39): implement `BaseEngine.locate_import_error` (or pass `import_locate=`) to get row /
+  column of apply errors.
+- Strict inputs (#37, #38, #39): tests that relied on lenient `running` / `time_scale`, unknown behavior
+  parameters, duplicate keys, empty config PUT or unknown import extensions need updating (see Breaking).
+- sme-bacnet-sim overrides `render_config_text`: accept `donor=` and pass it to `merge_yaml_text` so undo of a
+  device delete keeps its lines after other edits (#28, sme-bacnet-sim#42).
 
 ## [1.5.1] - 2026-12-02
 
@@ -114,8 +229,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Config errors (#23): sme-modbus-sim drops the generic part of its `config_errors.py` and the `PUT /api/config`
   route workaround, passing its message locator / protocol hints / partial checks as
   `config_errors={"locate": ..., "hints": ..., "extra": ...}` to `make_base_app` and `run_validate`. sme-ocpp-sim
-  gets located lines and `error_details` for `validate` / `PUT /api/config` as is (pass `config_model=` to
-  `run_validate` for "did you mean"). sme-bacnet-sim: `run_validate` output becomes one located line per error, its
+  gets located lines and `error_details` for `PUT /api/config` as is (it has no config `validate` command; its
+  start-up config errors are its own, #49). sme-bacnet-sim: `run_validate` output becomes one located line per error, its
   duplicate `_bad()` can go and `pydantic_errors(..., model=...)` replaces its `_pydantic_errors`.
 
 ## [1.4.1] - 2026-12-02

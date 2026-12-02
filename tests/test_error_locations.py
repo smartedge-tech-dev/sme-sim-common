@@ -1,0 +1,169 @@
+"""Error locations and messages (#39)."""
+import io
+import json
+
+import pytest
+from pydantic import model_validator
+from starlette.testclient import TestClient
+
+from sme_sim_common import cli
+from sme_sim_common.config import ConfigTextError, DuplicateKeyError, load_file, load_yaml, parse_text
+from sme_sim_common.config_errors import ConfigError, load_file_checked
+from sme_sim_common.web import make_base_app
+
+from _sim_fixture import Config, Engine
+
+TEXT = "devices:\n  - name: a\n    unit: 1\n  - name: b\n    unit: 2\n"
+
+
+class UConfig(Config):
+    @model_validator(mode="after")
+    def _units(self):
+        seen = {}
+        for d in self.devices:
+            if d.unit in seen:
+                raise ValueError(f"unit {d.unit} used by both '{seen[d.unit]}' and '{d.name}'")
+            seen[d.unit] = d.name
+        return self
+
+
+def _locate(msg, data):
+    devs = (data or {}).get("devices") or []
+    for i, d in enumerate(devs):
+        if isinstance(d, dict) and f"'{d.get('name')}'" in msg.split("both")[-1].split(" and ")[-1]:
+            return ("devices", i, "unit")
+        if isinstance(d, dict) and f"device {d.get('name')} " in msg:
+            return ("devices", i)
+    return None
+
+
+HOOKS = {"locate": _locate, "hints": lambda err, loc, msg: "give each device its own unit" if "unit" in msg else None}
+
+
+def _client(model=UConfig, **kw):
+    eng = Engine(parse_text(TEXT, model), config_text=TEXT)
+    return eng, TestClient(make_base_app(eng, manage_engine=False, config_model=model, config_errors=HOOKS, **kw))
+
+
+def test_device_put_cross_item_error_is_located():
+    eng, c = _client()
+    r = c.put("/api/devices/a/config", content=b"name: a\n# comment\nunit: 2\n")
+    body = r.json()
+    assert r.status_code == 400 and body["errors"] and body["error_details"]
+    d = body["error_details"][0]
+    # the conflicting item is the other device: path given, no line of the edited text
+    assert d["path"] == "devices[b].unit" and "line" not in d and "own unit" in d["message"]
+    assert eng.config_text == TEXT
+
+
+def test_device_put_reload_error_is_located_in_the_device_text():
+    eng, c = _client()
+    r = c.put("/api/devices/a/config", content=b"# my device\nname: boom\nunit: 1\n")
+    body = r.json()
+    assert r.status_code == 400 and body["error_details"][0]["path"] == "devices[boom]"
+    assert body["error_details"][0]["line"] == 2 and body["error"].startswith("line 2: devices[boom]:")
+
+
+def _boom_import(text):
+    return {".yaml": lambda e, files: (parse_text(text, Config), [], text) if text else
+            (parse_text("devices:\n  - name: boom\n", Config), [])}
+
+
+def test_import_apply_failure_has_details_with_the_file_name_and_row():
+    boom = "devices:\n  - name: x\n  - name: boom\n"
+    seen = []
+    eng, c = _client(model=Config, import_hooks=_boom_import(boom),
+                     import_locate=lambda f, e: seen.append((f, e.path)) or (3, "name"))
+    r = c.post("/api/config/import", files={"file": ("site.yaml", io.BytesIO(b"x"))})
+    d = r.json()["error_details"]
+    assert r.status_code == 400 and len(d) == 1
+    assert d[0] == {"sheet": "site.yaml", "row": 3, "column": "name", "message": "device boom cannot be built",
+                    "path": "devices[boom]", "line": 3}
+    assert seen == [("site.yaml", "devices[boom]")]
+
+
+def test_import_apply_failure_without_text_has_no_line():
+    eng, c = _client(model=Config, import_hooks=_boom_import(None))
+    d = c.post("/api/config/import", files={"file": ("s.yaml", io.BytesIO(b"x"))}).json()["error_details"]
+    assert d[0]["sheet"] == "s.yaml" and d[0]["path"] == "devices[boom]" and "line" not in d[0]
+
+
+DUP = "simulation:\n  running: true\ndevices: []\nsimulation:\n  running: false\n"
+
+
+def test_duplicate_keys_are_errors_everywhere(tmp_path):
+    with pytest.raises(DuplicateKeyError):
+        load_yaml(DUP)
+    f = tmp_path / "c.yaml"
+    f.write_text(DUP, encoding="utf-8")
+    with pytest.raises(DuplicateKeyError):
+        load_file(f, Config)
+    with pytest.raises(ConfigError, match=r"line 4: duplicate key 'simulation' \(first at line 1\)"):
+        load_file_checked(f, Config)
+    eng, c = _client(model=Config)
+    r = c.put("/api/config", content=DUP.encode())
+    assert r.status_code == 400 and "line 4" in r.json()["error"] and "'simulation'" in r.json()["error"]
+    r = c.put("/api/devices/a/config", content=b"name: a\nunit: 1\nunit: 3\n")
+    assert r.status_code == 400 and r.json()["error_details"][0]["line"] == 3
+    assert eng.config_text == TEXT
+    # merge keys may still override, nested duplicates are found too
+    assert load_yaml("b: &x {k: 1}\nc:\n  <<: *x\n  k: 2\n") == {"b": {"k": 1}, "c": {"k": 2}}
+    with pytest.raises(DuplicateKeyError):
+        load_yaml("a:\n  k: 1\n  k: 2\n")
+
+
+def test_duplicate_json_keys(tmp_path):
+    f = tmp_path / "c.json"
+    f.write_text('{"devices": [],\n "devices": []}', encoding="utf-8")
+    with pytest.raises(ConfigError, match="line 2: duplicate key 'devices'"):
+        load_file_checked(f, Config)
+
+
+@pytest.mark.parametrize("body, kind", [("- a\n- b\n", "a list"), ("hello\n", "a string"), ("42\n", "a number")])
+def test_top_level_must_be_a_mapping(body, kind, tmp_path, capsys):
+    with pytest.raises(ConfigTextError):
+        parse_text(body, Config)
+    eng, c = _client(model=Config)
+    err = c.put("/api/config", content=body.encode()).json()["error"]
+    assert "mapping" in err and kind in err and "Config" not in err
+    f = tmp_path / "c.yaml"
+    f.write_text(body, encoding="utf-8")
+    assert cli.run_validate([str(f)], prog="x", load=lambda p: load_file_checked(p, Config)) == 2
+    out = capsys.readouterr().err
+    assert "mapping" in out and kind in out and "Config" not in out
+
+
+def test_validate_file_errors_are_readable(tmp_path, capsys):
+    load = lambda p: load_file(p, Config)  # noqa: E731
+    bad = tmp_path / "l1.yaml"
+    bad.write_bytes(b"devices: []\na: \xe9\n")
+    for path, want in ((tmp_path, "is a directory"), (tmp_path / "nope.yaml", "file not found"),
+                       (bad, "l1.yaml:2: not UTF-8 text")):
+        assert cli.run_validate([str(path)], prog="x", load=load) == 2
+        out = capsys.readouterr().err
+        assert want in out and "Errno" not in out and "codec" not in out
+
+
+def test_valid_configs_are_unaffected():
+    assert parse_text(TEXT, Config).devices[1].name == "b"
+    assert parse_text("", Config).devices == []
+    assert parse_text(json.dumps({"devices": [{"name": "a"}]}), Config, fmt="json").devices[0].name == "a"
+
+
+class _LocatingEngine(Engine):
+    def locate_import_error(self, filename, located_error):  # #39 product interface
+        return (7, "unit") if located_error.path == "devices[boom]" else None
+
+
+def test_import_apply_failure_uses_the_engine_locate_method_without_a_param():
+    eng = _LocatingEngine(parse_text(TEXT, Config), config_text=TEXT)
+    c = TestClient(make_base_app(eng, manage_engine=False, config_model=Config, config_errors=HOOKS,
+                                 import_hooks=_boom_import("devices:\n  - name: boom\n")))
+    d = c.post("/api/config/import", files={"file": ("s.yaml", io.BytesIO(b"x"))}).json()["error_details"]
+    assert (d[0]["row"], d[0]["column"]) == (7, "unit")
+    # the make_base_app parameter still wins over the method
+    c = TestClient(make_base_app(eng, manage_engine=False, config_model=Config, config_errors=HOOKS,
+                                 import_hooks=_boom_import("devices:\n  - name: boom\n"),
+                                 import_locate=lambda f, e: (2, "name")))
+    d = c.post("/api/config/import", files={"file": ("s.yaml", io.BytesIO(b"x"))}).json()["error_details"]
+    assert (d[0]["row"], d[0]["column"]) == (2, "name")

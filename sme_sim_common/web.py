@@ -166,6 +166,18 @@ def _key_type(item_model, attr: str) -> type:
     return str
 
 
+def _no_data(text: str) -> bool:
+    """``True`` for a config text without data: empty, blanks or comments only (YAML ``null``). A syntax error is
+    left to the parser, which reports it with its line."""
+    import yaml
+    if not text.strip():
+        return True
+    try:
+        return yaml.safe_load(text) is None
+    except yaml.YAMLError:
+        return False
+
+
 def _accepts_kw(fn, name: str) -> bool:
     """Whether ``fn`` takes the keyword argument ``name`` (by name or through ``**kwargs``)."""
     import inspect
@@ -194,7 +206,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                   config_model: Optional[type] = None, xlsx=None, templates=None,
                   devices_attr: str = "devices", device_key: str = "name", device_model: Optional[type] = None,
                   duplicate_hook=None, manage_engine: bool = True, key_type: Optional[type] = None,
-                  create_hook=None, simulation_hook=None, import_hooks: Optional[dict] = None,
+                  create_hook=None, simulation_hook=None, import_hooks: Optional[dict] = None, import_locate=None,
                   max_import_bytes: int = MAX_IMPORT_BYTES, device_capture_hook=None, device_restore_hook=None,
                   undo_store=None, behavior_schema: Optional[list] = None, behavior_targets_hook=None,
                   behavior_apply_hook=None, behavior_validate_hook=None, config_errors: Optional[dict] = None):
@@ -216,7 +228,11 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
       Responses: success ``{"ok": true, "warnings": [str], "warning_details"?: [...]}`` (details only when
       there are warnings); failure 400 with ``errors: [str]`` and ``error_details: [{sheet, row?, column?,
       message, path?, line?}]`` (also when a hook raises; then ``detail`` stays the plain message text). Other files go
-      to ``xlsx``. ``POST /api/config/import`` exists when ``xlsx`` is on or ``import_hooks`` is given. A request
+      to ``xlsx``. ``import_locate(filename, located_error)`` (optional) maps an error of an imported
+      configuration that cannot be applied (a :class:`~sme_sim_common.config_errors.LocatedError` with ``path`` /
+      ``line``) to ``(row, column)`` of the uploaded file, or ``None``; it fills ``row`` / ``column`` of that
+      ``error_details`` item; without it the engine's ``locate_import_error`` method is used when it has one
+      (:meth:`~sme_sim_common.engine.BaseEngine.locate_import_error`). ``POST /api/config/import`` exists when ``xlsx`` is on or ``import_hooks`` is given. A request
       body larger than ``max_import_bytes`` (default :data:`MAX_IMPORT_BYTES`) is refused with 413 before it is
       parsed.
     * ``templates`` (needs ``templates=TemplateRegistry``): ``GET /api/templates``, ``POST /api/templates/reload``,
@@ -238,9 +254,10 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
       ``simulation_hook(engine, rest: dict) -> dict | None`` (sync or async) receives the other fields after
       ``running`` / ``time_scale`` were applied (``set_running`` is then skipped when neither is given); a dict
       result is merged into the response.
-    * ``undo`` (always available, see :mod:`sme_sim_common.undo`): ``POST /api/undo/{token}`` runs and drops a
-      stored entry: 200 ``{"ok": true, "runtime_restored": bool}``, 404 unknown / used / expired token, 409 the
-      entry no longer applies. ``DELETE /api/devices/{name}`` answers ``{"ok": true, "undo": token}``; the undo
+    * ``undo`` (always available, see :mod:`sme_sim_common.undo`): ``POST /api/undo/{token}`` runs a stored
+      entry: 200 ``{"ok": true, "runtime_restored": bool}``, 404 unknown / used / expired token, 409 the entry no
+      longer applies (the token is spent). Any other failure (e.g. 400, the restored config does not apply) keeps
+      the token, so the undo can be retried after fixing the cause (#44). ``DELETE /api/devices/{name}`` answers ``{"ok": true, "undo": token}``; the undo
       puts the device back at its old list position (409 when its key is taken again). A successful import
       answers ``undo`` too; its undo restores the configuration text from before the import (unmasked, comments
       kept) and reloads it; it is 409 once ``engine.config_text`` changed after the import (run / pause and the
@@ -271,12 +288,21 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
       ones), ``"editable": false`` lists a point that exists but cannot take a behavior (PUT is 409 with
       ``reason`` as ``detail``; it is left out of ``points``). When any item is a dict the GET answer also has
       ``"targets": [{"point", "editable", "behavior_kinds"?, "reason"?}, ...]`` for every listed point (the shell
-      behavior editor reads it); plain string lists answer as before. A ``product_routers`` route with the same method and path as one of these
+      behavior editor reads it); plain string lists answer as before. Like the apply hook, a targets hook raising
+      ``KeyError`` (the device is gone, e.g. deleted meanwhile) answers 404 and any other error 400, on both the
+      GET and the PUT (#45). A ``product_routers`` route with the same method and path as one of these
       (sme-bacnet-sim 0.6.0 has its own ``GET /api/behaviors``) wins: common's is then not registered.
 
     ``features`` maps a feature name to ``False`` to switch it off (default: on when its dependency is given).
     ``config_model`` defaults to ``type(engine.config)``, ``config_path`` to ``engine.config_path``.
     ``GET /`` serves ``static_dir/index.html`` with :data:`VERSION_TOKEN` replaced by the common version.
+    Config edit lock (#42): ``PUT /api/config``, ``POST /api/config/save`` / ``/api/config/import`` /
+    ``/api/simulation``, the device create / duplicate / delete / config PUT routes, ``POST /api/undo/{token}`` and
+    the behavior PUT run under ``engine.config_lock`` (:class:`~sme_sim_common.engine.ConfigEditLock`, also
+    ``app.state.config_lock``; engines that are not a ``BaseEngine`` get one), so concurrent edits are serialized.
+    A product route that reads the config, changes it and reloads holds the same lock (``async with
+    engine.config_lock:``); it is reentrant within a task, so hooks and undo entries called under it may take it.
+
     Errors are ``bad()`` exceptions rendered by :func:`error_response`. A ``PUT /api/config`` /
     ``PUT /api/devices/{device}/config`` body that does not parse or validate answers 400 with located errors
     (:func:`sme_sim_common.config_errors.config_put_error`: ``detail`` / ``error`` one string, plus ``errors`` and
@@ -297,9 +323,13 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
 
     from . import __version__ as common_version
     from .config import atomic_write_text, parse_text, write_config_text
-    from .config_errors import config_put_error
+    from .config import ConfigTextError, load_yaml
+    from .config_errors import config_put_error, locate_errors
+    from .engine import engine_config_lock
     from .undo import UndoConflict, UndoStore
     from .xlsx import RowError, RowMessage, XlsxUnavailable, error_details, pydantic_errors
+    from .config import _as_json_text
+    from .engine import clock_as_written, deliberate_clock_keys
     from .yaml_merge import config_data, merge_yaml_text
 
     def hook_errors(e: BaseException, filename: str) -> list:
@@ -317,9 +347,38 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
 
     def text_error(e: BaseException, text: str, model: Optional[type]) -> HTTPException:
         """400 with located errors (#23) for a YAML syntax / validation error of a config text."""
-        if isinstance(e, (yaml.YAMLError, ValidationError)):
+        if isinstance(e, (yaml.YAMLError, ValidationError, ConfigTextError)):
             return config_put_error(e, text, **{"model": model, **error_hooks})
         return bad(400, e)
+
+    def apply_errors(e: BaseException, filename: str, text: Optional[str], cfg: Any) -> list:
+        """Structured errors of an imported configuration that cannot be applied (#39): located in the imported
+        text (lines only when the importer returned the text), ``sheet`` = the uploaded file name, ``row`` /
+        ``column`` from the product's ``import_locate(filename, located_error)`` hook when it finds them."""
+        try:
+            src = text if text is not None else regen_text(cfg)
+        except Exception:  # noqa: BLE001 - best effort: no text, paths from the data only
+            src = None
+        located = locate_errors(e, src, **{"model": model_cls, **error_hooks})
+        out = []
+        for x in located:
+            if text is None:
+                x.line = x.column = None  # a regenerated text: its lines are not lines of the upload
+            detail = x.to_row_error(filename)
+            if locate_import is not None:
+                try:
+                    found = locate_import(filename, x)
+                except Exception:  # noqa: BLE001 - a failing hook must not hide the error itself
+                    found = None
+                if found:
+                    detail.row, detail.column = found
+            out.append(RowMessage(f"{filename}: {x.text()}", detail))
+        return out
+
+    # #39: the import_locate parameter, else the engine's own locate_import_error (BaseEngine product interface)
+    locate_import = import_locate if import_locate is not None else getattr(engine, "locate_import_error", None)
+    if not callable(locate_import):
+        locate_import = None
 
     def save_target():  # read per request: save_config(path) may have moved the engine to a new file
         return config_path if config_path is not None else getattr(engine, "config_path", None)
@@ -371,16 +430,68 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             raise bad(400, f"expected {what}")
         return data
 
-    def regen_text(cfg) -> str:
+    def regen_text(cfg, donor: Optional[str] = None, deliberate: Any = ()) -> str:
         """config_text for ``cfg`` keeping the layout of the current text (#21): the engine's own
         ``render_config_text`` when it has one (BaseEngine), else the set fields merged with the engine's
-        ``yaml_identity_keys`` / ``yaml_mask``."""
+        ``yaml_identity_keys`` / ``yaml_mask``. ``donor``: older text whose list items are copied as written when
+        they come back (#28, see :func:`~sme_sim_common.yaml_merge.merge_yaml_text`)."""
         render = getattr(engine, "render_config_text", None)
         if callable(render):
-            return render(cfg)
-        return merge_yaml_text(engine.config_text, config_data(cfg), getattr(engine, "yaml_identity_keys", None),
+            return render(cfg, donor=donor) if donor is not None and _accepts_kw(render, "donor") else render(cfg)
+        # #30: an engine mirroring its run-time clock into config.simulation must not write it into the text: the
+        # keys it records as changed by set_running (``_clock_keys``), else both clock keys of an engine with
+        # set_running, are put back to the current text's values while they still equal the run-time ones
+        keys = getattr(engine, "_clock_keys", None)
+        if keys is None and hasattr(engine, "set_running"):
+            keys = ("running", "time_scale")
+        # keys set on purpose are written: ``deliberate`` (an import's own clock, see deliberate_clock_keys) and
+        # the engine's clock_keys_to_write(old, new) when it has one (product interface)
+        choose = getattr(engine, "clock_keys_to_write", None)
+        written = set(deliberate) | set((choose(engine.config, cfg) if callable(choose) else None) or ())
+        runtime = {k: getattr(engine, k) for k in (keys or ()) if hasattr(engine, k) and k not in written}
+        data = clock_as_written(config_data(cfg), engine.config_text, runtime)
+        return merge_yaml_text(engine.config_text, data, getattr(engine, "yaml_identity_keys", None),
                                mask=getattr(engine, "yaml_mask", None),
-                               normalize=getattr(engine, "yaml_normalize", None))
+                               normalize=getattr(engine, "yaml_normalize", None), donor=donor)
+
+    def json_text(text: Optional[str]) -> Optional[str]:
+        # #29: a .json config file is read back as JSON, so a YAML text given for it (PUT /api/config, an import)
+        # becomes JSON when accepted, not only on save: config_text never holds YAML for a .json file
+        target = save_target()
+        if text is None or target is None or Path(target).suffix.lower() != ".json":
+            return text
+        try:
+            out = _as_json_text(text)
+        except ValueError as e:
+            raise bad(400, f"{Path(target).name} is a JSON file and this text cannot be written as JSON: {e}") from None
+        if out is text:  # JSON already: kept as written
+            return text
+        try:  # laid out like the current JSON text (key order, indent; unchanged data = that text)
+            json.loads(engine.config_text.lstrip(chr(0xFEFF)))
+            return merge_yaml_text(engine.config_text, json.loads(out))
+        except ValueError:
+            return out
+
+    async def text_body(request: Request) -> str:
+        """The request body as UTF-8 text; 400 (not 500) when it is not UTF-8 (#38)."""
+        raw = await request.body()
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as e:
+            line = raw[:e.start].count(b"\n") + 1
+            raise bad(400, f"the request body is not UTF-8 text (invalid byte 0x{raw[e.start]:02x} at line {line}, "
+                           f"byte {e.start}); send the configuration encoded as UTF-8") from None
+
+    # #42: one config edit lock per engine (engine.config_lock, app.state.config_lock), held across every
+    # read-modify-write route below so concurrent edits never reload a stale snapshot over each other
+    edit_lock = engine_config_lock(engine)
+
+    def locked(fn):
+        async def run(request: Request):
+            async with edit_lock:
+                return await fn(request)
+        run.__name__, run.__doc__ = fn.__name__, fn.__doc__
+        return run
 
     async def apply(cfg, text: Optional[str] = None) -> None:
         try:
@@ -416,11 +527,14 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
         return yaml_response(engine.config_text)
 
     async def config_put(request: Request):
-        text = (await request.body()).decode("utf-8")
+        text = await text_body(request)
         try:
+            if _no_data(text):  # #38: an empty / comment-only text never replaces the configuration
+                raise bad(400, "the configuration text is empty (only blanks or comments): nothing was changed")
             cfg = parse_text(text, model_cls)
         except (yaml.YAMLError, ValueError) as e:  # pydantic ValidationError is a ValueError
             raise text_error(e, text, model_cls) from None
+        text = json_text(text)
         before = engine.config_text
         mask = getattr(engine, "yaml_mask", None)
         if isinstance(mask, str) and mask and mask in text:
@@ -429,10 +543,16 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             await apply(cfg, None)
             return JSONResponse({"ok": True})
         await apply(cfg, text)
-        if text != before and text != getattr(engine, "saved_text", None) and _same_yaml(text, before):
-            mark = getattr(engine, "mark_dirty", None)
-            if mark is not None:  # comment / formatting-only edit: invisible to the parsed comparison
+        if text != before and _same_yaml(text, before):
+            # comment / formatting-only edit: invisible to the parsed comparison. mark_text_edited keeps saved_text,
+            # so putting the saved text back is clean again (#31); engines without it fall back to mark_dirty
+            mark = getattr(engine, "mark_text_edited", None)
+            if mark is not None:
                 mark()
+            elif text != getattr(engine, "saved_text", None):
+                mark = getattr(engine, "mark_dirty", None)
+                if mark is not None:
+                    mark()
         return JSONResponse({"ok": True})
 
     async def config_save(request: Request):  # SaveTracker calls engine.mark_saved() on success
@@ -443,14 +563,16 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             write_config_text(save_path, engine.config_text)
         except OSError as e:
             raise bad(400, f"cannot write {save_path}: {e.strerror or e}") from None
+        except ValueError as e:  # #29: a .json file whose text cannot be written as JSON
+            raise bad(400, f"cannot save {save_path}: {e}") from None
         engine.log_event("config", f"configuration saved to {save_path}")
         return JSONResponse({"ok": True, "path": str(save_path)})
 
     routes: list = [Route("/healthz", healthz),
                     Route("/api/version", api_version), Route("/api/state", api_state),
                     Route("/api/config", config_get, methods=["GET"]),
-                    Route("/api/config", config_put, methods=["PUT"]),
-                    Route("/api/config/save", config_save, methods=["POST"])]
+                    Route("/api/config", locked(config_put), methods=["PUT"]),
+                    Route("/api/config/save", locked(config_save), methods=["POST"])]
 
     # ---- simulation
 
@@ -460,6 +582,12 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             std = ("running", "time_scale")
             rest = {k: v for k, v in body.items() if k not in std}
             extra = None
+            # #38: strict types, no bool() / float() coercion ("false" is not false, true is not 1.0)
+            if body.get("running") is not None and not isinstance(body["running"], bool):
+                raise bad(400, f"running must be true or false (a JSON boolean), got {body['running']!r}")
+            ts = body.get("time_scale")
+            if ts is not None and (isinstance(ts, bool) or not isinstance(ts, (int, float))):
+                raise bad(400, f"time_scale must be a number, got {ts!r}")
             try:
                 if simulation_hook is None or any(k in body for k in std):
                     engine.set_running(body.get("running"), body.get("time_scale"))
@@ -472,7 +600,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                 resp.update(extra)
             return JSONResponse(resp)
 
-        routes.append(Route("/api/simulation", simulation, methods=["POST"]))
+        routes.append(Route("/api/simulation", locked(simulation), methods=["POST"]))
 
     # ---- xlsx
 
@@ -540,21 +668,30 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                 cfg, msgs = res[0], res[1]
                 text = res[2] if len(res) > 2 else None
                 what = f"configuration imported from {', '.join(uploads)}"
-            elif on["xlsx"]:
+            elif on["xlsx"] and ext == ".xlsx":
                 cfg, msgs = xlsx.import_xlsx(await first.read(), engine.config)
                 what = f"Excel workbook imported ({first.filename})"
-            else:
-                raise bad(400, f"cannot import {first.filename or 'the file'!r}: supported {', '.join(sorted(hooks))}")
+            else:  # #38: never parse an unknown file type as a workbook
+                supported = sorted({*hooks, *((".xlsx",) if on["xlsx"] else ())})
+                raise bad(400, f"unsupported file type {ext or '(no extension)'} ({first.filename or 'the file'}): "
+                               f"supported {', '.join(supported)}")
             raw = list(msgs or [])
             msgs = [str(m) for m in raw]
             if cfg is None:
                 raise bad(400, f"{len(msgs)} error(s) in {first.filename or 'the workbook'}", errors=raw)
+            text = json_text(text)
             before = engine.config_text  # unmasked original text (comments kept) for the undo
+            marked = deliberate_clock_keys(cfg, engine.config) if text is None else set()
+            mark = getattr(engine, "mark_clock_deliberate", None)
+            if marked and callable(mark):
+                mark(marked)  # #30: read by engine.clock_keys_to_write: the import's own clock is written
             try:
-                await engine.reload(cfg, text if text is not None else regen_text(cfg))
+                await engine.reload(cfg, text if text is not None else regen_text(cfg, deliberate=marked))
             except Exception as e:
+                for k in ("_clock_marked", "_clock_written"):  # a failed import leaves no pending clock decision
+                    getattr(engine, "__dict__", {}).pop(k, None)
                 raise bad(400, "the imported configuration cannot be applied",
-                          errors=hook_errors(e, "config") if isinstance(e, ValidationError) else [str(e)]) from None
+                          errors=apply_errors(e, first.filename or "", text, cfg)) from None
             if msgs:
                 what += f", {len(msgs)} warning(s): " + "; ".join(msgs[:5]) + (" ..." if len(msgs) > 5 else "")
             engine.log_event("config", what)
@@ -583,7 +720,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                 out["undo"] = store.put(undo_import, what)
             return JSONResponse(out)
 
-        routes.append(Route("/api/config/import", config_import, methods=["POST"]))
+        routes.append(Route("/api/config/import", locked(config_import), methods=["POST"]))
 
     # ---- devices (= items of the top-level list ``devices_attr``)
 
@@ -682,16 +819,30 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                     raise text_error(e, text, item_model) from None
                 raise bad(400, e) from None
 
-        async def apply_devices(items: list) -> None:
+        async def apply_devices(items: list, donor: Optional[str] = None,
+                                item: Optional[tuple] = None) -> None:
             # set fields only; config_data keeps nested models edited in place (#17: set_running changes
             # config.simulation without marking the parent's field as set, pause / time_scale must survive)
             data = dict(config_data(engine.config))
             data[devices_attr] = items
+
+            def failed(e: BaseException) -> HTTPException:
+                # #39: errors of the whole config caused by one edited device (unit conflicts, unknown template,
+                # ...) are located like PUT /api/config ones, with lines of the device text when inside it
+                if item is None:
+                    return bad(400, e)
+                return config_put_error(e, None, data=data, item=item, **{"model": model_cls, **error_hooks})
+
             try:
                 cfg = model_cls.model_validate(data)
             except ValueError as e:
-                raise bad(400, e) from None
-            await apply(cfg, regen_text(cfg))
+                raise failed(e) from None
+            try:
+                await engine.reload(cfg, regen_text(cfg, donor))
+            except HTTPException:
+                raise
+            except Exception as e:  # validation, behavior compile, bind errors: the old config keeps running
+                raise failed(e) from None
 
         async def device_create(request: Request):
             body = await json_object(request, "a device object")
@@ -744,17 +895,32 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             state = None
             if store is not None and device_capture_hook is not None:
                 state = await _call(device_capture_hook, engine, key)
+            before = engine.config_text  # #28: the device as written (comments) for the undo
             del items[i]
             await apply_devices(items)
             engine.log_event("config", f"device {device} deleted")
             out = {"ok": True}
             if store is not None:
+                after = engine.config_text
+
                 async def undo_delete() -> dict:
                     if any(device_key_of(d) == key for d in device_items()):
                         raise UndoConflict(f"device {key!r} already exists")
-                    now = [dump_item(d) for d in device_items()]
-                    now.insert(min(i, len(now)), gone)  # back at its old list position
-                    await apply_devices(now)
+                    restored = None
+                    if engine.config_text == after:  # nothing else changed: the text from before the delete
+                        try:
+                            restored = parse_text(before, model_cls)
+                        except Exception:  # noqa: BLE001 - fall back to re-inserting the device
+                            restored = None
+                    if restored is not None:
+                        clock = (engine.running, engine.time_scale) if hasattr(engine, "set_running") else None
+                        await apply(restored, before)
+                        if clock is not None and (engine.running, engine.time_scale) != clock:
+                            engine.set_running(*clock)  # #17: keep run / pause / scale
+                    else:  # other edits since: re-insert it, copying its old lines when the data is unchanged
+                        now = [dump_item(d) for d in device_items()]
+                        now.insert(min(i, len(now)), gone)  # back at its old list position
+                        await apply_devices(now, donor=before)
                     engine.log_event("config", f"device {device} restored")
                     if device_restore_hook is None:
                         return {"runtime_restored": False}
@@ -775,9 +941,9 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
         async def device_config_put(request: Request):
             device = request.path_params["device"]
             i, old = device_or_404(device)
-            text = (await request.body()).decode("utf-8")
+            text = await text_body(request)
             try:
-                data = yaml.safe_load(text)
+                data = load_yaml(text)  # #39: a key given twice is an error, not "the last one wins"
             except yaml.YAMLError as e:
                 raise text_error(e, text, item_model) from None
             dev = parse_device(data, text)
@@ -785,34 +951,37 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             name_free(new, skip_index=i)
             items = [dump_item(d) for d in device_items()]
             items[i] = dev
-            await apply_devices(items)
+            await apply_devices(items, item=((devices_attr, i), text))
             engine.log_event("config", f"device {device} updated"
                                        + (f" (renamed to {new})" if new != device_key_of(old) else ""))
             return JSONResponse({"ok": True, "name": new})
 
-        routes += [Route("/api/devices", device_create, methods=["POST"]),
-                   Route("/api/devices/{device}/duplicate", device_duplicate, methods=["POST"]),
-                   Route("/api/devices/{device}", device_delete, methods=["DELETE"]),
+        routes += [Route("/api/devices", locked(device_create), methods=["POST"]),
+                   Route("/api/devices/{device}/duplicate", locked(device_duplicate), methods=["POST"]),
+                   Route("/api/devices/{device}", locked(device_delete), methods=["DELETE"]),
                    Route("/api/devices/{device}/config", device_config_get, methods=["GET"]),
-                   Route("/api/devices/{device}/config", device_config_put, methods=["PUT"])]
+                   Route("/api/devices/{device}/config", locked(device_config_put), methods=["PUT"])]
 
     # ---- undo (entries put by the delete / import routes above or by the product through app.state.undo)
 
     if store is not None:
         async def undo_route(request: Request):
-            entry = store.take(request.path_params["token"])
+            token = request.path_params["token"]
+            entry = store.peek(token)  # #44: spent only on success or conflict, not on a retryable failure
             if entry is None:
                 raise bad(404, "unknown or expired undo token")
             try:
                 res = await _call(entry[1])
             except UndoConflict as e:
+                store.discard(token)
                 raise bad(409, f"cannot undo: {e}") from None
+            store.discard(token)
             out = {"ok": True, "runtime_restored": False}
             if isinstance(res, dict):
                 out.update(res)
             return JSONResponse(out)
 
-        routes.append(Route("/api/undo/{token}", undo_route, methods=["POST"]))
+        routes.append(Route("/api/undo/{token}", locked(undo_route), methods=["POST"]))
 
     # ---- behaviors: parameter schema for every product, editing only with the product's apply hook
 
@@ -844,8 +1013,16 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
         # (targets, detailed): detailed is true when the hook used the dict form for any item.
         if behavior_targets_hook is None:
             return None
-        items = list(await _call(behavior_targets_hook, engine, key) or ())
-        return [behavior_target(x) for x in items], any(isinstance(x, dict) for x in items)
+        # #45: the hook's errors map like behavior_apply_hook's (KeyError 404, others 400), never a 500
+        try:
+            items = list(await _call(behavior_targets_hook, engine, key) or ())
+            return [behavior_target(x) for x in items], any(isinstance(x, dict) for x in items)
+        except HTTPException:
+            raise
+        except KeyError as e:
+            raise bad(404, str(e.args[0]) if e.args else f"unknown device {key!r}") from None
+        except Exception as e:  # noqa: BLE001 - a broken hook / item is the request's 400, not a server crash
+            raise bad(400, e) from None
 
     if behavior_targets_hook is not None and not product_has("GET", "/api/devices/{device}/behavior-targets"):
         async def behavior_targets_get(request: Request):
@@ -893,6 +1070,12 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                     res = await _call(behavior_validate_hook, engine, key, point, spec)
                     if res is not None:
                         spec = res
+                # Everything is checked before the apply hook runs: a spec the response cannot carry (inf / nan
+                # from a validate hook's replacement) must not be applied and then answered with a 500.
+                try:
+                    json.dumps(spec, allow_nan=False)
+                except (TypeError, ValueError) as e:
+                    raise ValueError(f"behavior is not JSON-serializable: {e}") from None
                 out = await _call(behavior_apply_hook, engine, key, point, spec)
             except HTTPException:
                 raise
@@ -903,9 +1086,12 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             resp = {"ok": True, "behavior": spec}
             if isinstance(out, dict):
                 resp.update(out)
-            return JSONResponse(resp)
+            try:
+                return JSONResponse(resp)
+            except (TypeError, ValueError):  # the behavior is applied: never answer that with a 500
+                return JSONResponse({"ok": True, "behavior": spec})
 
-        routes.append(Route("/api/devices/{device}/points/{point}/behavior", behavior_put, methods=["PUT"]))
+        routes.append(Route("/api/devices/{device}/points/{point}/behavior", locked(behavior_put), methods=["PUT"]))
 
     # ---- live updates: first a snapshot, then the engine's messages ("reload" -> a fresh snapshot)
 
@@ -978,6 +1164,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
     app.state.features = on
     app.add_middleware(SaveTracker, engine=engine)
     app.state.undo = store
+    app.state.config_lock = edit_lock
     mount_common(app)
     if static is not None:
         mount_product_static(app, static)

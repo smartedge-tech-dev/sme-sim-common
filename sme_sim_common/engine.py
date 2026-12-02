@@ -16,6 +16,7 @@ from __future__ import annotations
 import abc
 import asyncio
 import contextlib
+import json
 import logging
 import time
 from collections import deque
@@ -27,11 +28,111 @@ import yaml
 from .config import dump_yaml, write_config_text
 from .yaml_merge import config_data, merge_yaml_text
 
-__all__ = ["EngineProtocol", "BaseEngine"]
+__all__ = ["EngineProtocol", "BaseEngine", "ConfigEditLock", "engine_config_lock", "clock_as_written",
+           "deliberate_clock_keys"]
+
+
+class ConfigEditLock:
+    """The engine's config edit lock (sme-sim-common#42): hold it across a whole "read ``engine.config`` /
+    ``config_text`` -> change -> ``reload``" so concurrent edits never work on a stale snapshot. Every
+    read-modify-write route of :func:`~sme_sim_common.web.make_base_app` holds it; a product route doing the same
+    uses ``async with engine.config_lock:``. Reentrant within one asyncio task, so a hook or undo entry called
+    while a common route holds it may take it again."""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._owner: Optional[asyncio.Task] = None
+        self._depth = 0
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    async def acquire(self) -> bool:
+        task = asyncio.current_task()
+        if task is not None and self._owner is task:
+            self._depth += 1
+            return True
+        await self._lock.acquire()
+        self._owner, self._depth = task, 1
+        return True
+
+    def release(self) -> None:
+        if self._depth == 0 or self._owner is not asyncio.current_task():
+            raise RuntimeError("config edit lock released by a task that does not hold it")
+        self._depth -= 1
+        if self._depth == 0:
+            self._owner = None
+            self._lock.release()
+
+    async def __aenter__(self) -> "ConfigEditLock":
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        self.release()
+
+
+_PLAIN_LOCKS: Dict[int, Any] = {}  # id -> (engine, lock) for engines that take no attributes
+
+
+def engine_config_lock(engine: Any) -> Any:
+    """The config edit lock of ``engine``: its ``config_lock`` (:attr:`BaseEngine.config_lock`, or one the product
+    set itself), else a :class:`ConfigEditLock` created now and stored as ``engine.config_lock``."""
+    lock = getattr(engine, "config_lock", None)
+    if lock is not None and hasattr(lock, "__aenter__"):
+        return lock
+    lock = ConfigEditLock()
+    try:
+        engine.config_lock = lock
+    except (AttributeError, TypeError):  # __slots__ / read-only engines: keep it here (engine held, id stays unique)
+        return _PLAIN_LOCKS.setdefault(id(engine), (engine, lock))[1]
+    return lock
 
 log = logging.getLogger("sme_sim_common.engine")
 
 _UNPARSABLE = object()
+
+
+def clock_as_written(data: Any, base: str, runtime: Dict[str, Any]) -> Any:
+    """``data`` (config data about to be merged into ``base``) with the run-time clock kept out
+    (sme-sim-common#30): each ``simulation`` key of ``runtime`` (``{"running": False, "time_scale": 5.0}``, the
+    values the engine runs with) whose value in ``data`` equals the run-time value is put back to what ``base``
+    says, or left out when ``base`` has none. A value different from the run-time one was set through the config
+    on purpose and is kept. Used by :meth:`BaseEngine.render_config_text` and by the web layer's re-render of
+    engines without it."""
+    if not runtime or not isinstance(data, dict) or not isinstance(data.get("simulation"), dict):
+        return data
+    try:
+        old = yaml.safe_load(base) if base and base.strip() else None
+    except yaml.YAMLError:
+        old = None
+    old = old if isinstance(old, dict) else {}
+    old_sim = old.get("simulation") if isinstance(old.get("simulation"), dict) else {}
+    sim = dict(data["simulation"])
+    for k, v in runtime.items():
+        if k not in sim or sim[k] != v:
+            continue
+        if k in old_sim:
+            sim[k] = old_sim[k]
+        else:
+            del sim[k]
+    data = dict(data)
+    if sim or "simulation" in old:
+        data["simulation"] = sim
+    else:
+        del data["simulation"]
+    return data
+
+def deliberate_clock_keys(config: Any, current: Any) -> set:
+    """The ``simulation.running`` / ``time_scale`` keys a config built from user data (an import without text)
+    sets itself (sme-sim-common#30): those in the ``model_fields_set`` of its own ``simulation`` object. A config
+    sharing the engine's ``simulation`` object (device edits, undo) carries none: that object holds the run-time
+    mirror."""
+    sim = getattr(config, "simulation", None)
+    if sim is None or sim is getattr(current, "simulation", None):
+        return set()
+    fields = getattr(sim, "model_fields_set", None) or ()
+    return {k for k in ("running", "time_scale") if k in fields}
 
 
 @runtime_checkable
@@ -83,9 +184,11 @@ class BaseEngine(abc.ABC):
     * ``stats_snapshot() -> dict | None``: per-interface counters pushed as ``{"type": "stats"}`` every
       ``stats_interval`` seconds while someone is subscribed (``None`` = no stats).
     * ``snapshot() -> dict`` (required): the full state for ``GET /api/state`` and ``/ws``.
-    * ``is_dirty() -> bool``: whether the running config differs from the saved file (default: compares
-      ``config_text`` with ``saved_text`` as parsed, model-normalised data; ``saved_text is None`` = never saved / no file = dirty). Override
-      to compare parsed models instead (e.g. masked secrets).
+    * ``is_dirty() -> bool``: whether the running *configuration* differs from the saved file (default: compares
+      ``config_text`` with ``saved_text`` as parsed, model-normalised data; ``saved_text is None`` = never saved /
+      no file = dirty). Override to compare parsed models instead (e.g. masked secrets). It only adds to
+      :attr:`dirty`: a comment / formatting-only edit (:meth:`mark_text_edited`) is decided by common and stays
+      dirty whatever the override returns (sme-sim-common#43).
 
     Unsaved-changes tracking: ``saved_text`` is the config text last known to be on disk (the loaded
     ``config_text`` at start when ``config_path`` is set, else ``None``). :meth:`reload` recomputes ``dirty``;
@@ -162,15 +265,22 @@ class BaseEngine(abc.ABC):
     def dump_config(self, config: Any) -> Any:
         """Override to control what :meth:`render_config_text` writes: return a ``dict`` (the config data, merged
         into the current ``config_text`` keeping its layout) or a ``str`` (used as ``config_text`` as is, the
-        pre-1.5 behaviour). Not overridden: the fields that were set (:func:`~sme_sim_common.yaml_merge.config_data`)
+        pre-1.5 behaviour: the product then owns the whole text, so keeping run-time values such as the
+        ``simulation.running`` / ``time_scale`` mirrored by :meth:`set_running` out of it is its job,
+        sme-sim-common#30). Not overridden: the fields that were set (:func:`~sme_sim_common.yaml_merge.config_data`)
         are merged. The base implementation returns the plain :func:`~sme_sim_common.config.dump_yaml` text."""
         return dump_yaml(config)
 
-    def render_config_text(self, config: Any, base: Optional[str] = None) -> str:
+    def render_config_text(self, config: Any, base: Optional[str] = None, donor: Optional[str] = None) -> str:
         """New ``config_text`` for ``config`` when the text is regenerated (:meth:`config_changed`, :meth:`reload`
         without text, device edits and imports of the web layer): the config data merged into ``base`` (default the
         current ``config_text``) with :func:`~sme_sim_common.yaml_merge.merge_yaml_text`, so comments, key order,
-        quoting and flow style of unchanged nodes survive and defaults are not spelled out (sme-sim-common#21)."""
+        quoting and flow style of unchanged nodes survive and defaults are not spelled out (sme-sim-common#21).
+        ``donor``: an older text whose list items are copied as written when they come back (undo of a device
+        delete, sme-sim-common#28). ``simulation.running`` / ``time_scale`` changed at run time by :meth:`set_running`
+        keep the values of ``base`` (left out when it has none), so the clock never leaks into the file
+        (sme-sim-common#30); a ``str`` from :meth:`dump_config` is used as is: the product owns that text, run-time
+        clock included (see :meth:`dump_config`)."""
         if type(self).dump_config is not BaseEngine.dump_config:
             out = self.dump_config(config)
             if isinstance(out, str):
@@ -180,8 +290,81 @@ class BaseEngine(abc.ABC):
             data = config_data(config)
         if base is None:
             base = self.__dict__.get("config_text") or ""
-        return merge_yaml_text(base, data, self.yaml_identity_keys, mask=self.yaml_mask,
-                               normalize=self.yaml_normalize)
+        if not base.strip() and self.config_path is not None and self.config_path.suffix.lower() == ".json":
+            base = "{}\n"  # #29: no text yet for a .json file: render JSON, not YAML
+        data = self._clock_as_written(data, base, config)
+        out = merge_yaml_text(base, data, self.yaml_identity_keys, mask=self.yaml_mask,
+                              normalize=self.yaml_normalize, donor=donor)
+        self._rendered_text = out  # reload() tells a re-rendered text from a user-provided one (#30)
+        return out
+
+    def _clock_as_written(self, data: Any, base: str, config: Any = None) -> Any:
+        """``data`` with the run-time clock (``simulation.running`` / ``time_scale`` changed by :meth:`set_running`)
+        put back to what ``base`` says, or left out when ``base`` has none: the clock is mirrored into
+        ``config.simulation`` so run / pause and the time scale survive device edits and undo (sme-sim-common#17),
+        but it must not leak into the text on a re-render (sme-sim-common#30). A key whose config value differs
+        from the run-time value was set through the config on purpose and is written, and so is every key
+        :meth:`clock_keys_to_write` (or :meth:`mark_clock_deliberate`) names for ``config``."""
+        keys = self.__dict__.get("_clock_keys")
+        if not keys:
+            return data
+        # the product's answer plus the marks (mark_clock_deliberate / an import's own clock): an override does
+        # not have to remember super()
+        written = set(self.clock_keys_to_write(self.__dict__.get("config"), config) or ())
+        written |= set(self.__dict__.get("_clock_marked") or ())
+        self._clock_written = written  # dropped from the record by the reload / config_changed that follows
+        return clock_as_written(data, base, {k: getattr(self, k) for k in keys if k not in written})
+
+    def clock_keys_to_write(self, old_config: Any, new_config: Any) -> set:
+        """Product interface (sme-sim-common#30): the ``simulation`` keys (``running`` / ``time_scale``) whose
+        value in ``new_config`` is written to ``config_text`` even when it equals the run-time value set by
+        :meth:`set_running`. Called on every re-render while such a run-time value exists (:meth:`config_changed`,
+        :meth:`reload` without text, device edits and imports of the web layer); ``old_config`` is the running
+        config (the same object as ``new_config`` for :meth:`config_changed`). Keys not returned are written only
+        when their value differs from the run-time one; otherwise they are taken for the run-time mirror and keep
+        the text's value.
+
+        Default: none. Common always adds the keys marked with :meth:`mark_clock_deliberate` and, for an import
+        without text, those the imported config sets on its own ``simulation`` object (``model_fields_set``,
+        :func:`deliberate_clock_keys`), so an override returns only its own keys (no ``super()`` needed). Override
+        when your product changes simulation values itself or your import hooks rebuild the simulation block (copy
+        it without marking the fields as set)."""
+        return set()
+
+    def mark_clock_deliberate(self, keys: Any) -> None:
+        """Call-site alternative to overriding :meth:`clock_keys_to_write` (kept for compatibility; always added to
+        its answer): the next re-render also writes these ``simulation`` keys, and the next :meth:`reload` / :meth:`config_changed` drops
+        them from the run-time record (sme-sim-common#30). Call before that reload / config_changed."""
+        self.__dict__["_clock_marked"] = set(keys)
+
+    def _forget_clock_keys(self, text: Optional[str]) -> None:
+        """Reset the record of :meth:`set_running` after the config was replaced (sme-sim-common#30): all of it when
+        ``text`` is a user-provided text (``PUT /api/config``, an import or undo restoring a text: its clock is the
+        file's), else the keys the re-render wrote on purpose (:meth:`clock_keys_to_write`) and those the new config
+        sets to something other than the run-time value. Call before :meth:`_sync_simulation`."""
+        self.__dict__.pop("_clock_marked", None)
+        written = self.__dict__.pop("_clock_written", None) or ()
+        rendered = self.__dict__.pop("_rendered_text", None)
+        keys = self.__dict__.get("_clock_keys")
+        if not keys:
+            return
+        if text is not None and text != rendered:
+            keys.clear()
+            return
+        for k in written:  # written on purpose: the text now holds them
+            keys.discard(k)
+        sim = getattr(self.config, "simulation", None)
+        for k in list(keys):
+            if sim is None or getattr(sim, k, None) != getattr(self, k):
+                keys.discard(k)
+
+    def locate_import_error(self, filename: str, located_error: Any) -> Optional[tuple]:
+        """Product interface (sme-sim-common#39): ``(row, column)`` in the uploaded file ``filename`` of an error of
+        an imported configuration that cannot be applied (a :class:`~sme_sim_common.config_errors.LocatedError`
+        with ``path`` / ``line``), or ``None``. Used by ``POST /api/config/import`` when ``make_base_app`` gets no
+        ``import_locate``. Override when your import hooks know which row / cell produced a config path. Default:
+        ``None`` (the error keeps ``sheet`` = file name, no row / column)."""
+        return None
 
     def _install(self, state: Any) -> None:
         self.state = state
@@ -207,7 +390,7 @@ class BaseEngine(abc.ABC):
         normalised through ``type(config).model_validate(...).model_dump()``, so a re-dump that only changes
         formatting or spells out defaults (masking, ``to_yaml`` of a device edit) is not dirty. Falls back to the
         raw YAML data when validation fails, and to text comparison when the YAML does not parse. Comment-only
-        edits are flagged by the caller with :meth:`mark_dirty` (``PUT /api/config`` does)."""
+        edits are not this method's concern: :attr:`dirty` adds them itself (:meth:`text_edited_dirty`)."""
         if self.saved_text is None:
             return True
         if self.config_text == self.saved_text:
@@ -239,12 +422,26 @@ class BaseEngine(abc.ABC):
                 cache.pop(next(iter(cache)))
         return cache[text]
 
+    @property
+    def config_lock(self) -> ConfigEditLock:
+        """Config edit lock (:class:`ConfigEditLock`, created on first use; sme-sim-common#42)."""
+        lock = self.__dict__.get("_config_lock")
+        if lock is None:
+            lock = self.__dict__["_config_lock"] = ConfigEditLock()
+        return lock
+
     # ------------------------------------------------------------ unsaved changes
+
+    def text_edited_dirty(self) -> bool:
+        """Common's part of :attr:`dirty`: after :meth:`mark_text_edited` (a comment / formatting-only
+        ``PUT /api/config``) the texts are compared as written until the next save (sme-sim-common#31 / #43)."""
+        return bool(self.__dict__.get("_text_edited")) and self.config_text != self.saved_text
 
     @property
     def dirty(self) -> bool:
-        """True when Save would change the config file (see :meth:`is_dirty`)."""
-        return bool(self.is_dirty())
+        """True when Save would change the config file: :meth:`text_edited_dirty` (decided by common) or the
+        product's :meth:`is_dirty` (which can only add, never clear a text edit; sme-sim-common#43)."""
+        return self.text_edited_dirty() or bool(self.is_dirty())
 
     def _update_dirty(self) -> None:
         """Broadcast ``{"type": "dirty"}`` when ``dirty`` changed since the last broadcast."""
@@ -256,6 +453,7 @@ class BaseEngine(abc.ABC):
     def mark_saved(self) -> None:
         """The running ``config_text`` is now on disk (idempotent)."""
         self.saved_text = self.config_text
+        self._text_edited = False
         self._update_dirty()
 
     def mark_dirty(self) -> None:
@@ -263,10 +461,18 @@ class BaseEngine(abc.ABC):
         self.saved_text = None
         self._update_dirty()
 
+    def mark_text_edited(self) -> None:
+        """The text was edited without changing the configuration (comments, formatting): until the next save,
+        ``dirty`` compares ``config_text`` with ``saved_text`` as written, so putting the saved text back makes
+        the config clean again (unlike :meth:`mark_dirty`, ``saved_text`` is kept; sme-sim-common#31)."""
+        self._text_edited = True
+        self._update_dirty()
+
     def config_changed(self) -> None:
         """The config objects were changed in place: re-render ``config_text`` (:meth:`render_config_text`, layout
         of the current text kept) and broadcast a dirty change."""
         self.config_text = self.render_config_text(self.config)
+        self._forget_clock_keys(None)
         self._update_dirty()
 
     def save_config(self, path: Optional[Union[str, Path]] = None) -> Path:
@@ -291,6 +497,7 @@ class BaseEngine(abc.ABC):
         old state. Either way the exception is re-raised and the old configuration keeps running."""
         lock = self._lock or asyncio.Lock()
         async with lock:
+            text = self._json_text(text)
             self.validate_config(config)
             new_state = self._build(config)
             old_config, old_state = self.config, self.state
@@ -302,12 +509,33 @@ class BaseEngine(abc.ABC):
                 self.config = old_config
                 self.log_event("error", f"reload failed, previous configuration kept: {e}")
                 raise
+            # rendered before the swap: clock_keys_to_write gets (running config, new config)
+            new_text = text if text is not None else self.render_config_text(config)
             self.config = config
-            self.config_text = text if text is not None else self.render_config_text(config)
+            self.config_text = new_text
+            self._forget_clock_keys(text)
             self._sync_simulation()
         self.log_event("config", "configuration reloaded")
         self.publish({"type": "reload"})
         self._update_dirty()
+
+    def _json_text(self, text: Optional[str]) -> Optional[str]:
+        """``text`` as JSON when the config file is ``.json`` (sme-sim-common#29): a product calling
+        ``reload(cfg, yaml_text)`` directly must not leave YAML in ``config_text`` until the next save. JSON text is
+        kept as written; a YAML text is laid out like the current JSON text when there is one. ``ValueError`` (before
+        anything is touched) when the text has no JSON form."""
+        if text is None or self.config_path is None or self.config_path.suffix.lower() != ".json":
+            return text
+        from .config import _as_json_text
+
+        out = _as_json_text(text)
+        if out is text:
+            return text
+        try:
+            json.loads((self.__dict__.get("config_text") or "").lstrip(chr(0xFEFF)))
+            return merge_yaml_text(self.config_text, json.loads(out))
+        except ValueError:
+            return out
 
     def _sync_simulation(self) -> None:
         sim = getattr(self.config, "simulation", None)
@@ -359,7 +587,8 @@ class BaseEngine(abc.ABC):
     # ------------------------------------------------------------ simulation clock
 
     def set_running(self, running: Optional[bool] = None, time_scale: Optional[float] = None) -> None:
-        """Run / pause and change the time scale; mirrored into ``config.simulation`` when it exists."""
+        """Run / pause and change the time scale; mirrored into ``config.simulation`` when it exists (run-time
+        state: a re-rendered ``config_text`` keeps the values the text had, see :meth:`render_config_text`)."""
         if time_scale is not None:
             ts = float(time_scale)
             if not 0 < ts <= self.max_time_scale:
@@ -372,6 +601,8 @@ class BaseEngine(abc.ABC):
             for k in ("running", "time_scale"):
                 with contextlib.suppress(AttributeError, TypeError, ValueError):
                     setattr(sim, k, getattr(self, k))
+                    # run-time value: kept out of re-rendered config text (#30, see _clock_as_written)
+                    self.__dict__.setdefault("_clock_keys", set()).add(k)
         self.log_event("info", f"simulation {'running' if self.running else 'paused'} (x{self.time_scale:g})")
         self.publish({"type": "simulation", "running": self.running, "time_scale": self.time_scale})
 

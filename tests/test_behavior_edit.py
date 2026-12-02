@@ -53,7 +53,9 @@ def test_schema_defaults_build_and_required_params_are_needed(tmp_path):
 def test_validate_behavior():
     for none in (None, {}, {"type": "none"}, {"type": "static"}):
         assert validate_behavior(none) is None
-    assert validate_behavior({"type": "sine", "min": "5", "extra": 1}) == {"type": "sine", "min": "5", "extra": 1}
+    assert validate_behavior({"type": "sine", "min": "5"}) == {"type": "sine", "min": "5"}
+    with pytest.raises(ValueError, match="unknown parameter 'extra'"):  # #37: unknown keys are rejected
+        validate_behavior({"type": "sine", "min": "5", "extra": 1})
     with pytest.raises(ValueError, match="unknown behavior type"):
         validate_behavior({"type": "nope"})
     with pytest.raises(ValueError) as e:
@@ -234,3 +236,52 @@ def test_shell_behavior_editor_limits_types_per_point():
     assert "if (Array.isArray(o.kinds))" in js
     assert "!allowed || allowed.includes(x.type) || x.type === spec.type" in js
     assert 'toast(target.reason || t("shell.beh.not_editable", { point: o.point }), "error");' in js
+
+
+def test_unknown_param_did_you_mean():  # #48
+    bad = {"type": "sine", "min": 1, "max": 2, "perod": 3}
+    for fn in (validate_behavior, make_behavior):  # PUT route and config-file path
+        with pytest.raises(ValueError, match=r"unknown parameter .perod. \(did you mean .period.\?"):
+            fn(bad)
+    with pytest.raises(ValueError, match=r"unknown parameter .zzzz. \(known: "):
+        make_behavior({"type": "sine", "zzzz": 1})
+    from sme_sim_common.templates import substitute
+    for text in ("{voltag}", "x{voltag}y"):
+        with pytest.raises(ValueError, match=r"did you mean .voltage.\?"):
+            substitute(text, {"voltage": 1})
+
+
+def test_make_behavior_unknown_params_follow_product_schema():
+    """#48: make_behavior checks unknown keys against the product's schema, not only the built-in one."""
+    import copy
+    import pytest
+    from sme_sim_common.behaviors import BEHAVIOR_SCHEMA, make_behavior
+
+    with pytest.raises(ValueError, match="did you mean 'period'"):
+        make_behavior({"type": "sine", "perod": 10, "period": 10, "min": 0, "max": 1})
+    schema = copy.deepcopy(BEHAVIOR_SCHEMA)
+    for s in schema:
+        if s["type"] == "sine":
+            s["params"].append({"name": "note", "kind": "text", "default": "", "required": False,
+                                "min": None, "max": None, "choices": None, "path": False})
+    assert make_behavior({"type": "sine", "period": 10, "min": 0, "max": 1, "note": "x"}, schema=schema) is not None
+    with pytest.raises(ValueError, match="unknown parameter 'note'"):
+        make_behavior({"type": "sine", "period": 10, "min": 0, "max": 1, "note": "x"})
+
+def test_targets_hook_errors_are_404_or_400_not_500():
+    # #45: KeyError from behavior_targets_hook (device gone meanwhile) is 404, any other error 400, GET and PUT
+    errors = {"exc": KeyError("device 'a' is gone")}
+
+    def targets(engine, key):
+        raise errors["exc"]
+    eng, c = _client(behavior_targets_hook=targets, behavior_apply_hook=lambda e, k, p, s: None)
+    put = {"behavior": None}
+    r = c.get("/api/devices/a/behavior-targets")
+    assert r.status_code == 404 and "gone" in r.json()["detail"]
+    assert c.put("/api/devices/a/points/v/behavior", json=put).status_code == 404
+    errors["exc"] = RuntimeError("targets backend failed")
+    r = c.get("/api/devices/a/behavior-targets")
+    assert r.status_code == 400 and "targets backend failed" in r.json()["detail"]
+    assert c.put("/api/devices/a/points/v/behavior", json=put).status_code == 400
+    _, c2 = _client(behavior_targets_hook=lambda e, k: [{"no_point": 1}])  # malformed item
+    assert c2.get("/api/devices/a/behavior-targets").status_code == 400

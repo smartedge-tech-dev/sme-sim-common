@@ -44,8 +44,31 @@ jobs:
           path: dist
       - uses: pypa/gh-action-pypi-publish@release/v1
 
-  github-release:
+  # PyPI's index can lag behind the upload (#35: a product CI could not install a fresh release). Wait until a
+  # plain `pip` sees the new version; the GitHub release (the signal for the products) is created only after that.
+  pypi-index:
     needs: pypi
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Wait until pip sees the new version (every 15 s, up to 10 min)
+        shell: bash
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          for i in $(seq 1 40); do
+            # --no-cache-dir: pip would otherwise reuse its cached (stale) index page. --pre for rc versions.
+            if python -m pip download --no-cache-dir --no-deps --pre --dest "$RUNNER_TEMP/probe" "sme-sim-common==${ver}"; then
+              echo "sme-sim-common ${ver} is on the PyPI index"; exit 0
+            fi
+            echo "Attempt ${i}/40: sme-sim-common ${ver} not on the index yet"
+            sleep 15
+          done
+          echo "sme-sim-common ${ver} did not appear on the PyPI index within 10 minutes"; exit 1
+
+  github-release:
+    needs: pypi-index
     runs-on: ubuntu-latest
     permissions:
       contents: write
