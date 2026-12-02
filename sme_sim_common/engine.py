@@ -192,7 +192,9 @@ class BaseEngine(abc.ABC):
     def dump_config(self, config: Any) -> Any:
         """Override to control what :meth:`render_config_text` writes: return a ``dict`` (the config data, merged
         into the current ``config_text`` keeping its layout) or a ``str`` (used as ``config_text`` as is, the
-        pre-1.5 behaviour). Not overridden: the fields that were set (:func:`~sme_sim_common.yaml_merge.config_data`)
+        pre-1.5 behaviour: the product then owns the whole text, so keeping run-time values such as the
+        ``simulation.running`` / ``time_scale`` mirrored by :meth:`set_running` out of it is its job,
+        sme-sim-common#30). Not overridden: the fields that were set (:func:`~sme_sim_common.yaml_merge.config_data`)
         are merged. The base implementation returns the plain :func:`~sme_sim_common.config.dump_yaml` text."""
         return dump_yaml(config)
 
@@ -204,7 +206,8 @@ class BaseEngine(abc.ABC):
         ``donor``: an older text whose list items are copied as written when they come back (undo of a device
         delete, sme-sim-common#28). ``simulation.running`` / ``time_scale`` changed at run time by :meth:`set_running`
         keep the values of ``base`` (left out when it has none), so the clock never leaks into the file
-        (sme-sim-common#30); a ``str`` from :meth:`dump_config` is used as is."""
+        (sme-sim-common#30); a ``str`` from :meth:`dump_config` is used as is: the product owns that text, run-time
+        clock included (see :meth:`dump_config`)."""
         if type(self).dump_config is not BaseEngine.dump_config:
             out = self.dump_config(config)
             if isinstance(out, str):

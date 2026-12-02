@@ -300,6 +300,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
     from .config_errors import config_put_error
     from .undo import UndoConflict, UndoStore
     from .xlsx import RowError, RowMessage, XlsxUnavailable, error_details, pydantic_errors
+    from .engine import clock_as_written
     from .yaml_merge import config_data, merge_yaml_text
 
     def hook_errors(e: BaseException, filename: str) -> list:
@@ -379,7 +380,15 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
         render = getattr(engine, "render_config_text", None)
         if callable(render):
             return render(cfg, donor=donor) if donor is not None and _accepts_kw(render, "donor") else render(cfg)
-        return merge_yaml_text(engine.config_text, config_data(cfg), getattr(engine, "yaml_identity_keys", None),
+        # #30: an engine mirroring its run-time clock into config.simulation must not write it into the text: the
+        # keys it records as changed by set_running (``_clock_keys``), else both clock keys of an engine with
+        # set_running, are put back to the current text's values while they still equal the run-time ones
+        keys = getattr(engine, "_clock_keys", None)
+        if keys is None and hasattr(engine, "set_running"):
+            keys = ("running", "time_scale")
+        runtime = {k: getattr(engine, k) for k in (keys or ()) if hasattr(engine, k)}
+        data = clock_as_written(config_data(cfg), engine.config_text, runtime)
+        return merge_yaml_text(engine.config_text, data, getattr(engine, "yaml_identity_keys", None),
                                mask=getattr(engine, "yaml_mask", None),
                                normalize=getattr(engine, "yaml_normalize", None), donor=donor)
 

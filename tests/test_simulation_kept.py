@@ -149,3 +149,36 @@ def test_clock_set_by_an_import_without_text_is_written():
     assert c.post("/api/config/import", files={"file": ("n.yaml", b"x")}).status_code == 200
     assert _sim_block(eng.config_text) == {"running": True, "time_scale": 2}
     assert (eng.running, eng.time_scale) == (True, 2.0) and _keys(eng) == set()
+
+class _PlainEngine:
+    """An engine without render_config_text / the clock record: web.py re-renders with merge_yaml_text."""
+
+    def __init__(self, inner):
+        object.__setattr__(self, "_inner", inner)
+
+    def __getattr__(self, name):
+        if name in ("render_config_text", "_clock_keys"):
+            raise AttributeError(name)
+        return getattr(self._inner, name)
+
+    def __setattr__(self, name, value):
+        setattr(self._inner, name, value)
+
+
+@pytest.mark.parametrize("text", [NO_SIM, WITH_SIM], ids=["no-simulation-block", "simulation-block"])
+def test_clock_never_leaks_through_the_merge_fallback(text):
+    # #30: engines without render_config_text get the same protection from regen_text's merge_yaml_text path
+    inner = Engine(parse_text(text, Config), config_text=text)
+    eng = _PlainEngine(inner)
+    c = TestClient(make_base_app(eng, manage_engine=False))
+    assert c.post("/api/simulation", json={"running": False, "time_scale": 5}).status_code == 200
+    want = _sim_block(text)
+    assert c.post("/api/devices", json={"name": "c", "unit": 3}).status_code == 200
+    assert c.post("/api/devices/c/duplicate", json={}).status_code == 200
+    tok = c.delete("/api/devices/a").json()["undo"]
+    assert c.post(f"/api/undo/{tok}").json()["ok"]
+    _paused(inner)
+    assert _sim_block(inner.config_text) == want
+    inner.config.simulation.time_scale = 2.0  # a deliberate change differing from the run-time value is written
+    assert c.post("/api/devices", json={"name": "d", "unit": 4}).status_code == 200
+    assert _sim_block(inner.config_text) == {**(want or {}), "time_scale": 2.0}
