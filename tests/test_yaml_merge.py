@@ -675,3 +675,34 @@ def test_merge_key_kept(monkeypatch):
     data = yaml.safe_load(MERGED)
     del data["dev"]["a"]  # an inherited key removed
     assert _check(MERGED, data) == MERGED.replace("<<: *base", "<<: {}")
+
+
+ALIAS_ITEMS = ("base: &b {port: 1}  # base\nc: &c 3\nl:\n  # one\n  - *b  # alias b\n  # two\n  - x: 2\n"
+               "  # three\n  - *c\ny: 2  # why\n")
+
+
+def test_alias_list_items_are_located(monkeypatch):  # sme-sim-common#40: `- *b` items keep their text
+    _no_dump(monkeypatch)
+    data = yaml.safe_load(ALIAS_ITEMS)
+    data["l"].reverse()
+    assert _check(ALIAS_ITEMS, data) == ("base: &b {port: 1}  # base\nc: &c 3\nl:\n  # three\n  - *c\n  # two\n"
+                                         "  - x: 2\n  # one\n  - *b  # alias b\ny: 2  # why\n")
+    data = yaml.safe_load(ALIAS_ITEMS)
+    del data["l"][1]
+    assert _check(ALIAS_ITEMS, data) == ALIAS_ITEMS.replace("  # two\n  - x: 2\n", "")
+    data = yaml.safe_load(ALIAS_ITEMS)
+    del data["l"][0]
+    assert _check(ALIAS_ITEMS, data) == ALIAS_ITEMS.replace("  # one\n  - *b  # alias b\n", "")
+    data = yaml.safe_load(ALIAS_ITEMS)
+    data["l"].insert(1, {"x": 9})
+    assert _check(ALIAS_ITEMS, data) == ALIAS_ITEMS.replace("  # two\n", "  - x: 9\n  # two\n")
+    data = yaml.safe_load(ALIAS_ITEMS)
+    data["l"][0] = {"port": 5}  # the alias item diverges
+    assert _check(ALIAS_ITEMS, data) == ALIAS_ITEMS.replace("- *b", "- port: 5")
+    data = yaml.safe_load(ALIAS_ITEMS)
+    data["base"]["port"] = 5  # the anchor changes for every use
+    assert _check(ALIAS_ITEMS, data) == ALIAS_ITEMS.replace("port: 1", "port: 5")
+    data = yaml.safe_load(ALIAS_ITEMS)
+    data["l"] = [data["l"][2], {"x": 2, "z": 1}, data["l"][0]]  # alias items moved around a replaced item
+    assert _check(ALIAS_ITEMS, data) == ("base: &b {port: 1}  # base\nc: &c 3\nl:\n  # three\n  - *c\n"
+                                         "  - x: 2\n    z: 1\n  # one\n  - *b  # alias b\ny: 2  # why\n")
