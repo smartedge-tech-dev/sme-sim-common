@@ -172,7 +172,9 @@ class BaseEngine(abc.ABC):
         current ``config_text``) with :func:`~sme_sim_common.yaml_merge.merge_yaml_text`, so comments, key order,
         quoting and flow style of unchanged nodes survive and defaults are not spelled out (sme-sim-common#21).
         ``donor``: an older text whose list items are copied as written when they come back (undo of a device
-        delete, sme-sim-common#28)."""
+        delete, sme-sim-common#28). ``simulation.running`` / ``time_scale`` changed at run time by :meth:`set_running`
+        keep the values of ``base`` (left out when it has none), so the clock never leaks into the file
+        (sme-sim-common#30); a ``str`` from :meth:`dump_config` is used as is."""
         if type(self).dump_config is not BaseEngine.dump_config:
             out = self.dump_config(config)
             if isinstance(out, str):
@@ -182,8 +184,36 @@ class BaseEngine(abc.ABC):
             data = config_data(config)
         if base is None:
             base = self.__dict__.get("config_text") or ""
+        data = self._clock_as_written(data, base)
         return merge_yaml_text(base, data, self.yaml_identity_keys, mask=self.yaml_mask,
                                normalize=self.yaml_normalize, donor=donor)
+
+    def _clock_as_written(self, data: Any, base: str) -> Any:
+        """``data`` with the run-time clock (``simulation.running`` / ``time_scale`` changed by :meth:`set_running`)
+        put back to what ``base`` says, or left out when ``base`` has none: the clock is mirrored into
+        ``config.simulation`` so run / pause and the time scale survive device edits and undo (sme-sim-common#17),
+        but it must not leak into the text on a re-render (sme-sim-common#30)."""
+        keys = self.__dict__.get("_clock_keys")
+        if not keys or not isinstance(data, dict) or not isinstance(data.get("simulation"), dict):
+            return data
+        try:
+            old = yaml.safe_load(base) if base.strip() else None
+        except yaml.YAMLError:
+            old = None
+        old_sim = old.get("simulation") if isinstance(old, dict) else None
+        old_sim = old_sim if isinstance(old_sim, dict) else {}
+        sim = dict(data["simulation"])
+        for k in keys:
+            if k in old_sim:
+                sim[k] = old_sim[k]
+            else:
+                sim.pop(k, None)
+        data = dict(data)
+        if sim or "simulation" in (old if isinstance(old, dict) else {}):
+            data["simulation"] = sim
+        else:
+            del data["simulation"]
+        return data
 
     def _install(self, state: Any) -> None:
         self.state = state
@@ -372,7 +402,8 @@ class BaseEngine(abc.ABC):
     # ------------------------------------------------------------ simulation clock
 
     def set_running(self, running: Optional[bool] = None, time_scale: Optional[float] = None) -> None:
-        """Run / pause and change the time scale; mirrored into ``config.simulation`` when it exists."""
+        """Run / pause and change the time scale; mirrored into ``config.simulation`` when it exists (run-time
+        state: a re-rendered ``config_text`` keeps the values the text had, see :meth:`render_config_text`)."""
         if time_scale is not None:
             ts = float(time_scale)
             if not 0 < ts <= self.max_time_scale:
@@ -385,6 +416,8 @@ class BaseEngine(abc.ABC):
             for k in ("running", "time_scale"):
                 with contextlib.suppress(AttributeError, TypeError, ValueError):
                     setattr(sim, k, getattr(self, k))
+                    # run-time value: kept out of re-rendered config text (#30, see _clock_as_written)
+                    self.__dict__.setdefault("_clock_keys", set()).add(k)
         self.log_event("info", f"simulation {'running' if self.running else 'paused'} (x{self.time_scale:g})")
         self.publish({"type": "simulation", "running": self.running, "time_scale": self.time_scale})
 

@@ -1,5 +1,6 @@
 """#17: pause / time_scale survive device add / delete / duplicate / config edit / undo and import undo."""
 import pytest
+import yaml
 from starlette.testclient import TestClient
 
 from sme_sim_common.config import parse_text
@@ -54,3 +55,51 @@ def test_import_undo_keeps_the_clock(text):
     assert c.post(f"/api/undo/{tok}").json()["ok"]
     _paused(eng)
     assert eng.config_text == text  # the restored text itself is untouched
+
+
+def _sim_block(text):
+    return (yaml.safe_load(text) or {}).get("simulation")
+
+
+@pytest.mark.parametrize("text", [NO_SIM, WITH_SIM], ids=["no-simulation-block", "simulation-block"])
+def test_clock_never_leaks_into_the_text(text, tmp_path):
+    # #30: run / pause and time_scale are run-time values; device edits, duplicate, import, undo and save keep the
+    # file's simulation block as it was, while the clock itself stays paused (#17)
+    eng, c = _client(text)
+    f = tmp_path / "site.yaml"
+    f.write_text(text, encoding="utf-8")
+    eng.config_path = f
+    want = _sim_block(text)
+    steps = [lambda: c.post("/api/devices", json={"name": "c", "unit": 3}),
+             lambda: c.put("/api/devices/c/config", content="name: c\nunit: 4\n"),
+             lambda: c.post("/api/devices/c/duplicate", json={}),
+             lambda: c.delete("/api/devices/a")]
+    for step in steps:
+        r = step()
+        assert r.status_code == 200
+        _paused(eng)
+        assert _sim_block(eng.config_text) == want
+        assert "running" not in eng.config_text and "time_scale" not in eng.config_text
+    assert c.post(f"/api/undo/{r.json()['undo']}").json()["ok"]
+    _paused(eng)
+    assert _sim_block(eng.config_text) == want
+    tok = c.post("/api/config/import", files={"file": ("n.yaml", NEW.encode())}).json()["undo"]
+    c.post("/api/simulation", json={"running": False, "time_scale": 5})  # the imported text set its own clock
+    assert c.post(f"/api/undo/{tok}").json()["ok"]
+    _paused(eng)
+    assert _sim_block(eng.config_text) == want
+    assert c.post("/api/devices", json={"name": "d", "unit": 5}).status_code == 200
+    assert c.post("/api/config/save").status_code == 200
+    saved = f.read_text(encoding="utf-8")
+    assert _sim_block(saved) == want
+    assert "running" not in saved and "time_scale" not in saved
+    _paused(eng)
+
+
+def test_clock_written_by_the_user_is_kept_as_written():
+    # #30: a running / time_scale the file sets stays as written, not replaced by the run-time value
+    text = "simulation:\n  running: true\n  time_scale: 2\n" + NO_SIM
+    eng, c = _client(text)
+    assert c.post("/api/devices", json={"name": "c", "unit": 3}).status_code == 200
+    _paused(eng)
+    assert _sim_block(eng.config_text) == {"running": True, "time_scale": 2}
