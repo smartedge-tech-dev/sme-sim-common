@@ -165,6 +165,7 @@ def test_delete_undo_after_other_edits_keeps_them_and_the_device_comments():
     for kept in ("# file header", "# b: the meter in cabinet 2", "# trailing note", "# inside b"):
         assert kept in text
     assert text.index("- name: a") < text.index("cabinet 2") < text.index("- name: b") < text.index("- name: c")
+    assert text == COMMENTED.replace("unit: 3", "unit: 7")  # #52: the blank line above b too
 
 
 def test_failed_undo_keeps_the_token_for_a_retry():
@@ -227,14 +228,16 @@ COERCED = """# plant
 devices:
   - name: a
     gain: 2
+
   # b: the PID loop of pump 2
   - name: b   # tuned by hand
     gain: 8
     # mode left to its default
+
   - name: c
     gain: 3
 """
-B_BLOCK = COERCED[COERCED.index("  # b:"):COERCED.index("  - name: c")]
+B_BLOCK = COERCED[COERCED.index("    gain: 2\n") + 12:COERCED.index("  - name: c")]  # blank lines included
 
 
 def _coercing(text, path=None):
@@ -253,6 +256,7 @@ def test_delete_undo_after_other_edits_copies_a_coerced_device_as_written():
     text = eng.config_text
     assert B_BLOCK in text and text.startswith("# plant\ndevices:\n  - name: a\n    gain: 2\n" + B_BLOCK)
     assert "mode:" not in text and "8.0" not in text
+    assert text == COERCED.replace("    gain: 3\n", "    gain: 5.0\n")  # the whole document as before, but c
 
 
 def test_delete_undo_after_other_edits_json_keeps_the_device_as_written(tmp_path):
@@ -269,3 +273,19 @@ def test_delete_undo_after_other_edits_json_keeps_the_device_as_written(tmp_path
     out = eng.config_text
     assert b_text in out and json.loads(out)["devices"][1] == {"gain": 8, "name": "b"}
     assert type(json.loads(out)["devices"][1]["gain"]) is int and "mode" not in out
+    assert out == text.replace('"gain": 3', '"gain": 5.0')
+
+
+def test_donor_copy_restores_the_blank_lines_above_the_item():
+    """#52: a donor item gets the blank lines it had above it, from the blank run where it goes or added."""
+    from sme_sim_common.yaml_merge import merge_yaml_text
+
+    donor = "devices:\n\n  - name: a\n\n  # b\n  - name: b\n  - name: c\n"
+    data = {"devices": [{"name": "a"}, {"name": "b"}, {"name": "c"}]}
+    assert merge_yaml_text("devices:\n\n  - name: a\n\n  - name: c\n", data, donor=donor) == donor
+    assert merge_yaml_text("devices:\n  - name: a\n  - name: c\n", data, donor=donor) == \
+        "devices:\n  - name: a\n\n  # b\n  - name: b\n  - name: c\n"
+    first = {"devices": [{"name": "b"}, {"name": "a"}, {"name": "c"}]}
+    assert merge_yaml_text("devices:\n\n\n  - name: a\n  - name: c\n", first,
+                           donor="devices:\n\n  - name: b\n\n  - name: a\n  - name: c\n") == \
+        "devices:\n\n  - name: b\n\n  - name: a\n  - name: c\n"
