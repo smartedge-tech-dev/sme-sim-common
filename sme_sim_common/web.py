@@ -265,7 +265,13 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
       a dict result is merged into ``{"ok": true, "behavior": spec}``. ``key`` is the device key (typed as for
       the device routes, 404 when unknown). ``behavior_targets_hook(engine, key) -> [point, ...]`` (optional)
       names the points that take a behavior: other points are 404 and ``GET /api/devices/{device}/behavior-targets``
-      answers ``{"points": [...]}``. A ``product_routers`` route with the same method and path as one of these
+      answers ``{"points": [...]}``. An item may also be a dict ``{"point": name, "behavior_kinds": [type, ...],
+      "editable": bool, "reason": str}`` (all keys but ``point`` optional): ``behavior_kinds`` limits the types the
+      PUT accepts for that point (``none`` / removal is always allowed; other types are 400 naming the allowed
+      ones), ``"editable": false`` lists a point that exists but cannot take a behavior (PUT is 409 with
+      ``reason`` as ``detail``; it is left out of ``points``). When any item is a dict the GET answer also has
+      ``"targets": [{"point", "editable", "behavior_kinds"?, "reason"?}, ...]`` for every listed point (the shell
+      behavior editor reads it); plain string lists answer as before. A ``product_routers`` route with the same method and path as one of these
       (sme-bacnet-sim 0.6.0 has its own ``GET /api/behaviors``) wins: common's is then not registered.
 
     ``features`` maps a feature name to ``False`` to switch it off (default: on when its dependency is given).
@@ -805,15 +811,34 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
 
         routes.append(Route("/api/behaviors", behaviors_get, methods=["GET"]))
 
-    async def behavior_targets(key) -> Optional[list]:
+    def behavior_target(item) -> dict:
+        # A hook item is a point name (editable, any type) or a dict with per-point limits (#20).
+        if not isinstance(item, dict):
+            return {"point": str(item), "editable": True}
+        if item.get("point") is None:
+            raise ValueError(f"behavior_targets_hook: item without 'point': {item!r}")
+        t = {"point": str(item["point"]), "editable": item.get("editable", True) is not False}
+        if item.get("behavior_kinds") is not None:
+            t["behavior_kinds"] = [str(k) for k in item["behavior_kinds"]]
+        if item.get("reason") is not None:
+            t["reason"] = str(item["reason"])
+        return t
+
+    async def behavior_targets(key) -> Optional[tuple]:
+        # (targets, detailed): detailed is true when the hook used the dict form for any item.
         if behavior_targets_hook is None:
             return None
-        return [str(x) for x in (await _call(behavior_targets_hook, engine, key) or ())]
+        items = list(await _call(behavior_targets_hook, engine, key) or ())
+        return [behavior_target(x) for x in items], any(isinstance(x, dict) for x in items)
 
     if behavior_targets_hook is not None and not product_has("GET", "/api/devices/{device}/behavior-targets"):
         async def behavior_targets_get(request: Request):
             _, d = device_or_404(request.path_params["device"])
-            return JSONResponse({"points": await behavior_targets(device_key_of(d))})
+            targets, detailed = await behavior_targets(device_key_of(d))
+            resp = {"points": [t["point"] for t in targets if t["editable"]]}
+            if detailed:
+                resp["targets"] = targets
+            return JSONResponse(resp)
 
         routes.append(Route("/api/devices/{device}/behavior-targets", behavior_targets_get, methods=["GET"]))
 
@@ -821,9 +846,14 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
         async def behavior_put(request: Request):
             _, d = device_or_404(request.path_params["device"])
             key, point = device_key_of(d), request.path_params["point"]
-            targets = await behavior_targets(key)
-            if targets is not None and point not in targets:
-                raise bad(404, f"device {key!r}: no point {point!r} that takes a behavior")
+            found = await behavior_targets(key)
+            target = None
+            if found is not None:
+                target = next((t for t in found[0] if t["point"] == point), None)
+                if target is None:
+                    raise bad(404, f"device {key!r}: no point {point!r} that takes a behavior")
+                if not target["editable"]:
+                    raise bad(409, target.get("reason") or f"device {key!r}: point {point!r} does not take a behavior")
             body = await json_object(request)
             if "yaml" in body:
                 text = body["yaml"]
@@ -839,6 +869,10 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                 raise bad(400, "expected {\"behavior\": {...} | null} or {\"yaml\": \"...\"}")
             try:
                 spec = validate_behavior(spec, beh_schema)
+                kinds = target.get("behavior_kinds") if target else None
+                if kinds is not None and spec and spec.get("type") not in kinds:
+                    raise ValueError(f"point {point!r} does not take behavior type {spec.get('type')!r}"
+                                     f" (allowed: {', '.join(kinds) or 'none'})")
                 if behavior_validate_hook is not None:
                     res = await _call(behavior_validate_hook, engine, key, point, spec)
                     if res is not None:

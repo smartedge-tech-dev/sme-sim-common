@@ -135,6 +135,12 @@ def test_no_reserved_i18n_keys():
 - `Sheet(..., required_headers=("value",))`：列の存在のみ必須でセルは空でも可（`required` は従来どおり
   「存在かつ非空」）。`skip_blank=("value",)`：`value` が空の行はエラーにせず読み飛ばします（`Network` のような
   key / value シート向け）。
+- ビヘイビアエディタのポイント別制限：`behavior_targets_hook(engine, key)` はポイント名に加えて dict も返せます。
+  `{"point": "coil1", "behavior_kinds": ["pulse", "expr", "follow"]}` はそのポイントの PUT で受け付ける種類を
+  制限し（削除 / `none` は常に可、それ以外は 400 で許可種類を表示）、`Shell.behaviorEditor` の選択肢も絞ります。
+  `{"point": "ir1", "editable": False, "reason": "read-only input register"}` は存在するが編集できないポイント
+  （PUT は 409、`detail` に reason。エディタはダイアログを開かずエラートーストで理由を表示）。このとき
+  `GET .../behavior-targets` は `"targets": [...]` も返します。ポイント名だけを返す製品は従来どおりです。
 
 ### 設定の書き戻し
 

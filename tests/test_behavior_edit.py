@@ -181,3 +181,56 @@ def test_shell_behavior_editor_contract():
     assert "if (!info.editable) return null;" in js
     ids = set(re.findall(r'id: "([\w-]+)"', js[js.index("behavior editor"):js.index("ready-made menus")]))
     assert ids and all(i.startswith("sh-") for i in ids)
+
+
+# ---------------------------------------------------------------- per-point limits (#20)
+
+def _limited_client(seen):
+    def targets(engine, key):
+        if key != "a":
+            return ["x"]  # plain names keep the old answer shape
+        return ["p1",
+                {"point": "bit", "behavior_kinds": ["pulse", "expr", "follow"]},
+                {"point": "ro", "editable": False, "reason": "read-only input register"},
+                {"point": "fixed", "editable": False}]
+
+    return _client(behavior_apply_hook=lambda e, k, p, s: seen.append((p, s)), behavior_targets_hook=targets)
+
+
+def test_targets_dict_form_answers_details():
+    _, c = _limited_client([])
+    assert c.get("/api/devices/b/behavior-targets").json() == {"points": ["x"]}
+    assert c.get("/api/devices/a/behavior-targets").json() == {
+        "points": ["p1", "bit"],
+        "targets": [{"point": "p1", "editable": True},
+                    {"point": "bit", "editable": True, "behavior_kinds": ["pulse", "expr", "follow"]},
+                    {"point": "ro", "editable": False, "reason": "read-only input register"},
+                    {"point": "fixed", "editable": False}]}
+
+
+def test_put_checks_behavior_kinds_and_not_editable_reason():
+    seen = []
+    _, c = _limited_client(seen)
+    r = c.put("/api/devices/a/points/bit/behavior", json={"behavior": {"type": "sine"}})
+    assert r.status_code == 400
+    assert "'sine'" in r.json()["detail"] and "pulse, expr, follow" in r.json()["detail"]
+    r = c.put("/api/devices/a/points/bit/behavior", json={"yaml": "type: expr\nexpr: '1'\n"})
+    assert r.status_code == 200, r.text
+    assert c.put("/api/devices/a/points/bit/behavior", json={"behavior": None}).status_code == 200
+    assert c.put("/api/devices/a/points/bit/behavior", json={"behavior": {"type": "none"}}).status_code == 200
+    assert c.put("/api/devices/a/points/p1/behavior", json={"behavior": {"type": "sine"}}).status_code == 200
+    r = c.put("/api/devices/a/points/ro/behavior", json={"behavior": {"type": "sine"}})
+    assert r.status_code == 409 and r.json()["detail"] == "read-only input register"
+    r = c.put("/api/devices/a/points/fixed/behavior", json={"behavior": None})
+    assert r.status_code == 409 and "does not take a behavior" in r.json()["detail"]
+    assert c.put("/api/devices/a/points/gone/behavior", json={"behavior": None}).status_code == 404
+    assert [p for p, _ in seen] == ["bit", "bit", "bit", "p1"]
+
+
+def test_shell_behavior_editor_limits_types_per_point():
+    js = (STATIC_DIR / "shell" / "shell.js").read_text(encoding="utf-8")
+    assert "behaviorTarget(o).then((target) =>" in js
+    assert "/behavior-targets`" in js and "b.targets.find(" in js
+    assert "if (Array.isArray(o.kinds))" in js
+    assert "!allowed || allowed.includes(x.type) || x.type === spec.type" in js
+    assert 'toast(target.reason || t("shell.beh.not_editable", { point: o.point }), "error");' in js
