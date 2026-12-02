@@ -21,6 +21,11 @@ Products now pin the exact common version (`==X.Y.Z`; release candidates first, 
   instead of being written as YAML (#29).
 
 ### Added
+- Product interfaces: what common cannot decide for every product is an overridable method common calls, listed
+  in README "Product interfaces". New: `BaseEngine.clock_keys_to_write(old_config, new_config)` (simulation keys
+  written even when equal to the run-time value, #30) and `BaseEngine.locate_import_error(filename, error)`
+  (row / column of an import apply error, #39; the `make_base_app(import_locate=...)` parameter still wins).
+- `load_yaml` / `DuplicateKeyError` / `ConfigTextError` (#39); `BaseEngine.mark_clock_deliberate(keys)` (#30).
 - `merge_yaml_text(..., donor=text)` and `BaseEngine.render_config_text(..., donor=text)`: a list item that is
   inserted and equals an item of a block list of the older `donor` text is copied from there as written, with its
   comment lines, instead of being dumped.
