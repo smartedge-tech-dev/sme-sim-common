@@ -21,6 +21,7 @@ everything else stay byte for byte.
 from __future__ import annotations
 
 import bisect
+import copy
 import datetime as _dt
 import json
 import logging
@@ -116,7 +117,7 @@ def _plain(py: Any, js: Any) -> Any:
 
 
 def merge_yaml_text(base_text: Optional[str], new_data: Any, keys: Optional[IdentityKeys] = None, *,
-                    mask: Optional[str] = None) -> str:
+                    mask: Optional[str] = None, normalize: Optional[Callable[[Any], Any]] = None) -> str:
     """Return YAML text for ``new_data`` that keeps the layout of ``base_text`` wherever the data did not change.
 
     ``base_text`` is the product's current config text (``engine.config_text``: what the user last loaded, PUT or
@@ -127,7 +128,15 @@ def merge_yaml_text(base_text: Optional[str], new_data: Any, keys: Optional[Iden
     "unchanged": the value from ``base_text`` is kept (and the key is left out when there is none), so the
     placeholder never reaches the text.
 
-    Guarantee: ``yaml.safe_load(result) == new_data`` (after mask resolution). Without a usable base (empty, JSON,
+    ``normalize``: the product's view of a config, e.g.
+    ``lambda d: Config.model_validate(d).model_dump(mode="json", exclude_defaults=True)``. When given, what counts
+    as changed is decided on ``normalize(old)`` vs ``normalize(new)``: a path whose normalized value is the same
+    keeps the text as written even if the raw data differs (``60`` in the file, ``"60"`` after a coercing
+    validator; defaults spelled out by a ``model_dump()`` rebuild are not added), and only paths that really changed
+    take the raw value of ``new_data``. If ``normalize`` raises, it is ignored.
+
+    Guarantee: ``yaml.safe_load(result) == new_data`` (after mask resolution; with ``normalize``, the written data
+    is the blend described above, which normalizes like ``new_data``). Without a usable base (empty, JSON,
     not a mapping, unparsable) or when an in-place edit cannot be verified, the result is the plain
     :func:`~sme_sim_common.config.dump_yaml` of the data. Byte order mark and CRLF line ends of the base are kept.
     """
@@ -151,6 +160,14 @@ def merge_yaml_text(base_text: Optional[str], new_data: Any, keys: Optional[Iden
     eff = _unmask(None if old is _MISSING else old, new_data, "", ks, mask)
     if eff is _MISSING:
         eff = {}
+    if normalize is not None and isinstance(old, dict) and isinstance(eff, dict):
+        try:
+            on, nn = normalize(copy.deepcopy(old)), normalize(copy.deepcopy(eff))
+        except Exception:  # noqa: BLE001 - an invalid base / data: compare the raw data
+            log.debug("normalize failed; comparing raw data", exc_info=True)
+        else:
+            blended = _blend(old, eff, on, nn, "", ks)
+            eff = {} if blended is _MISSING else blended
 
     out: Optional[str] = None
     if isinstance(old, dict) and isinstance(eff, dict) and eff:
@@ -247,6 +264,37 @@ def _unmask(old: Any, new: Any, path: str, keys: Mapping[str, Tuple[str, ...]], 
                 res.append(r)
         return res
     return new
+
+
+def _blend(o: Any, n: Any, on: Any, nn: Any, path: str, keys: Mapping[str, Tuple[str, ...]]) -> Any:
+    """Data to write: ``o`` (old raw) where the normalized values agree, else ``n`` (new raw). ``_MISSING`` = absent."""
+    if _same(on, nn):
+        return o
+    if isinstance(o, dict) and isinstance(n, dict) and isinstance(on, dict) and isinstance(nn, dict):
+        out = {}
+        for k in list(o) + [k for k in n if k not in o]:
+            r = _blend(o.get(k, _MISSING), n.get(k, _MISSING), on.get(k, _MISSING), nn.get(k, _MISSING),
+                       _join(path, k), keys)
+            if r is not _MISSING:
+                out[k] = r
+        return out
+    if (isinstance(o, list) and isinstance(n, list) and isinstance(on, list) and isinstance(nn, list)
+            and len(on) == len(o) and len(nn) == len(n)):
+        out_l = []
+        for j, i in enumerate(_align(path, o, n, keys)):
+            if i is None:
+                out_l.append(n[j])
+                continue
+            r = _blend(o[i], n[j], on[i], nn[j], path + "[]", keys)
+            if r is not _MISSING:
+                out_l.append(r)
+        return out_l
+    return n
+
+
+def _same(a: Any, b: Any) -> bool:
+    return (a is _MISSING and b is _MISSING) or (a is not _MISSING and b is not _MISSING and type(a) is type(b)
+                                                 and a == b)
 
 
 # ---------------------------------------------------------------------------------------------------- text merge

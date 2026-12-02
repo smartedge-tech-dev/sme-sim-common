@@ -379,7 +379,8 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
         if callable(render):
             return render(cfg)
         return merge_yaml_text(engine.config_text, config_data(cfg), getattr(engine, "yaml_identity_keys", None),
-                               mask=getattr(engine, "yaml_mask", None))
+                               mask=getattr(engine, "yaml_mask", None),
+                               normalize=getattr(engine, "yaml_normalize", None))
 
     async def apply(cfg, text: Optional[str] = None) -> None:
         try:

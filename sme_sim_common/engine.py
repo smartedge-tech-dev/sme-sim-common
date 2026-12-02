@@ -111,6 +111,11 @@ class BaseEngine(abc.ABC):
     #: Placeholder of masked secrets (e.g. ``"********"``): a config value equal to it is treated as unchanged and
     #: never written into ``config_text``.
     yaml_mask: Optional[str] = None
+    #: Optional product view of config data used to decide what changed (``normalize`` of
+    #: :func:`~sme_sim_common.yaml_merge.merge_yaml_text`): define a method ``def yaml_normalize(self, data)`` (or a
+    #: ``staticmethod``) returning e.g. ``Config.model_validate(data).model_dump(mode="json", exclude_defaults=True)``,
+    #: so coerced values (``60`` vs ``"60"``) and spelled-out defaults do not rewrite the text.
+    yaml_normalize: Any = None
 
     def __init__(self, config: Any, *, config_text: Optional[str] = None,
                  config_path: Optional[Union[str, Path]] = None, base_dir: Optional[Union[str, Path]] = None):
@@ -175,7 +180,8 @@ class BaseEngine(abc.ABC):
             data = config_data(config)
         if base is None:
             base = self.__dict__.get("config_text") or ""
-        return merge_yaml_text(base, data, self.yaml_identity_keys, mask=self.yaml_mask)
+        return merge_yaml_text(base, data, self.yaml_identity_keys, mask=self.yaml_mask,
+                               normalize=self.yaml_normalize)
 
     def _install(self, state: Any) -> None:
         self.state = state

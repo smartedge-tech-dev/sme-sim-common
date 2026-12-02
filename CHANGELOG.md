@@ -6,6 +6,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-02
+
+### Added
+- `merge_yaml_text(..., normalize=callable)` and the `BaseEngine.yaml_normalize` hook (a method, or a
+  `staticmethod`, taking the config data): what counts as changed is decided on `normalize(old)` vs
+  `normalize(new)`, e.g. `Config.model_validate(d).model_dump(mode="json", exclude_defaults=True)`. A path whose
+  normalized value is unchanged keeps the text as written even when the raw data differs, so a validator coercing
+  `HeartbeatInterval: 60` to `"60"` no longer rewrites the line as `'60'`, and a config rebuilt with a full
+  `model_dump()` (every field set) no longer adds its defaults to the file. Paths that really changed take the raw
+  value of the new data. The web layer passes `engine.yaml_normalize` for engines without `render_config_text`.
+  A failing `normalize` is ignored (raw comparison, as in 1.5.0). Requested by sme-ocpp-sim.
+
 ## [1.5.0] - 2026-12-02
 
 ### Added
