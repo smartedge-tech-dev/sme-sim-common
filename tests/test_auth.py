@@ -171,3 +171,46 @@ def test_login_page_localized(client):
     assert r.status_code == 401 and '<html lang="zh-CN">' in r.text and LOGIN_STRINGS["zh"]["invalid"] in r.text
     r = client.get("/", headers={"Accept": "text/html"})
     assert '<html lang="en">' in r.text and "Token required" in r.text
+
+
+def _redirect_app():
+    async def any_path(request):
+        return PlainTextResponse("ok")
+
+    return Starlette(routes=[Route("/{p:path}", any_path)])
+
+
+def test_redirect_non_ascii_path_is_reencoded():
+    c = TestClient(TokenAuthMiddleware(_redirect_app(), "tok"))
+    r = c.get("/テスト/x?token=tok", follow_redirects=False)
+    assert r.status_code == 302
+    assert r.headers["location"] == "/%E3%83%86%E3%82%B9%E3%83%88/x"
+
+
+def test_redirect_keeps_encoded_question_mark_in_path():
+    c = TestClient(TokenAuthMiddleware(_redirect_app(), "tok"))
+    r = c.get("/a%3Fb/c?token=tok", follow_redirects=False)
+    assert r.status_code == 302 and r.headers["location"] == "/a%3Fb/c"
+
+
+def test_redirect_without_raw_path_quotes_decoded_path():
+    seen = []
+
+    async def send(msg):
+        seen.append(msg)
+
+    async def receive():
+        return {"type": "http.request"}
+
+    import asyncio
+
+    scope = {"type": "http", "method": "GET", "path": "/a b/テ?x", "query_string": b"token=tok", "headers": []}
+    asyncio.run(TokenAuthMiddleware(_redirect_app(), "tok")(scope, receive, send))
+    loc = dict(seen[0]["headers"])[b"location"]
+    assert loc == b"/a%20b/%E3%83%86%3Fx"
+
+
+def test_redirect_keeps_other_query_params():
+    c = TestClient(TokenAuthMiddleware(_redirect_app(), "tok"))
+    r = c.get("/p/テ?a=1&token=tok&b=x%20y&c=%E3%83%86", follow_redirects=False)
+    assert r.headers["location"] == "/p/%E3%83%86?a=1&b=x+y&c=%E3%83%86"
