@@ -16,7 +16,7 @@ import shutil
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Literal, TypeVar, Union
+from typing import Any, Dict, List, Literal, Optional, Tuple, TypeVar, Union
 
 import yaml
 from pydantic import BaseModel, ConfigDict
@@ -26,6 +26,9 @@ from .yaml_merge import config_data, merge_yaml_text  # noqa: F401  (re-exported
 __all__ = [
     "StrictModel",
     "parse_text",
+    "load_yaml",
+    "ConfigTextError",
+    "DuplicateKeyError",
     "load_file",
     "dump_yaml",
     "atomic_write_text",
@@ -71,9 +74,91 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
 
+class ConfigTextError(ValueError):
+    """A config text that parses but has no valid shape (top level not a mapping, duplicate JSON key); ``line`` /
+    ``column`` (1-based) when known (sme-sim-common#39)."""
+
+    def __init__(self, message: str, line: Optional[int] = None, column: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.line, self.column = line, column
+
+
+class DuplicateKeyError(yaml.constructor.ConstructorError):
+    """The same key twice in one YAML mapping (sme-sim-common#39): PyYAML would silently keep the last one."""
+
+    def __init__(self, key: Any, first: Any, mark: Any) -> None:
+        super().__init__(None, None, f"duplicate key {key!r} (first at line {first.line + 1})", mark)
+        self.key, self.first_line = key, first.line + 1
+
+
+class _StrictLoader(yaml.SafeLoader):
+    """``SafeLoader`` refusing duplicate mapping keys (merge keys ``<<`` may still be overridden)."""
+
+    def construct_mapping(self, node, deep=False):
+        if isinstance(node, yaml.MappingNode):
+            seen: Dict[Any, Any] = {}
+            for key_node, _ in node.value:
+                if key_node.tag == "tag:yaml.org,2002:merge":
+                    continue
+                try:
+                    key = self.construct_object(key_node, deep=True)
+                    hash(key)
+                except Exception:  # unhashable / bad key: the base class reports it
+                    continue
+                if key in seen:
+                    raise DuplicateKeyError(key, seen[key], key_node.start_mark)
+                seen[key] = key_node.start_mark
+        return super().construct_mapping(node, deep)
+
+
+def load_yaml(text: str) -> Any:
+    """``yaml.safe_load`` that raises :class:`DuplicateKeyError` (a ``MarkedYAMLError``, with the line) for a key
+    given twice in one mapping instead of silently keeping the last (sme-sim-common#39)."""
+    return yaml.load(text, Loader=_StrictLoader)
+
+
+def _json_pairs(pairs: List[Tuple[Any, Any]]) -> Dict[Any, Any]:
+    out: Dict[Any, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ConfigTextError(f"duplicate key {k!r}")
+        out[k] = v
+    return out
+
+
+def _type_name(data: Any) -> str:
+    if isinstance(data, list):
+        return "a list"
+    if isinstance(data, bool):
+        return f"a boolean ({str(data).lower()})"
+    if isinstance(data, (int, float)):
+        return f"a number ({data!r})"
+    if isinstance(data, str):
+        return f"a string ({data[:40]!r})"
+    return f"a {type(data).__name__} value"
+
+
 def parse_text(text: str, model_cls: type[M], *, fmt: Literal["yaml", "json"] | None = "yaml") -> M:
-    """Parse YAML or JSON text into ``model_cls`` (YAML is a superset of JSON; ``None`` means YAML)."""
-    data = json.loads(text) if fmt == "json" else yaml.safe_load(text)
+    """Parse YAML or JSON text into ``model_cls`` (YAML is a superset of JSON; ``None`` means YAML). An empty text
+    is the default config. A key given twice is an error (:class:`DuplicateKeyError` for YAML; JSON:
+    :class:`ConfigTextError`, or the YAML error with its line when the text is also YAML), as is a top level that is
+    not a ``key: value`` mapping (:class:`ConfigTextError`) (sme-sim-common#39)."""
+    if fmt == "json":
+        try:
+            data = json.loads(text, object_pairs_hook=_json_pairs)
+        except ConfigTextError:
+            try:  # the line of the duplicate: JSON is YAML
+                load_yaml(text)
+            except DuplicateKeyError:
+                raise
+            except yaml.YAMLError:
+                pass
+            raise
+    else:
+        data = load_yaml(text)
+    if data is not None and not isinstance(data, dict):
+        raise ConfigTextError("the configuration must be a mapping of 'key: value' entries at the top level, got "
+                              + _type_name(data), line=1)
     return model_cls.model_validate(data or {})
 
 
@@ -129,7 +214,7 @@ def _as_json_text(text: str) -> str:
     except ValueError:
         pass
     try:
-        data = yaml.safe_load(body)
+        data = load_yaml(body)
     except yaml.YAMLError as e:
         raise ValueError(f"the configuration is neither JSON nor YAML, cannot save it as JSON: {e}") from None
 

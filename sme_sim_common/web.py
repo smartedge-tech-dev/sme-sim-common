@@ -206,7 +206,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                   config_model: Optional[type] = None, xlsx=None, templates=None,
                   devices_attr: str = "devices", device_key: str = "name", device_model: Optional[type] = None,
                   duplicate_hook=None, manage_engine: bool = True, key_type: Optional[type] = None,
-                  create_hook=None, simulation_hook=None, import_hooks: Optional[dict] = None,
+                  create_hook=None, simulation_hook=None, import_hooks: Optional[dict] = None, import_locate=None,
                   max_import_bytes: int = MAX_IMPORT_BYTES, device_capture_hook=None, device_restore_hook=None,
                   undo_store=None, behavior_schema: Optional[list] = None, behavior_targets_hook=None,
                   behavior_apply_hook=None, behavior_validate_hook=None, config_errors: Optional[dict] = None):
@@ -228,7 +228,10 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
       Responses: success ``{"ok": true, "warnings": [str], "warning_details"?: [...]}`` (details only when
       there are warnings); failure 400 with ``errors: [str]`` and ``error_details: [{sheet, row?, column?,
       message, path?, line?}]`` (also when a hook raises; then ``detail`` stays the plain message text). Other files go
-      to ``xlsx``. ``POST /api/config/import`` exists when ``xlsx`` is on or ``import_hooks`` is given. A request
+      to ``xlsx``. ``import_locate(filename, located_error)`` (optional) maps an error of an imported
+      configuration that cannot be applied (a :class:`~sme_sim_common.config_errors.LocatedError` with ``path`` /
+      ``line``) to ``(row, column)`` of the uploaded file, or ``None``; it fills ``row`` / ``column`` of that
+      ``error_details`` item. ``POST /api/config/import`` exists when ``xlsx`` is on or ``import_hooks`` is given. A request
       body larger than ``max_import_bytes`` (default :data:`MAX_IMPORT_BYTES`) is refused with 413 before it is
       parsed.
     * ``templates`` (needs ``templates=TemplateRegistry``): ``GET /api/templates``, ``POST /api/templates/reload``,
@@ -309,7 +312,8 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
 
     from . import __version__ as common_version
     from .config import atomic_write_text, parse_text, write_config_text
-    from .config_errors import config_put_error
+    from .config import ConfigTextError, load_yaml
+    from .config_errors import config_put_error, locate_errors
     from .undo import UndoConflict, UndoStore
     from .xlsx import RowError, RowMessage, XlsxUnavailable, error_details, pydantic_errors
     from .config import _as_json_text
@@ -331,9 +335,33 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
 
     def text_error(e: BaseException, text: str, model: Optional[type]) -> HTTPException:
         """400 with located errors (#23) for a YAML syntax / validation error of a config text."""
-        if isinstance(e, (yaml.YAMLError, ValidationError)):
+        if isinstance(e, (yaml.YAMLError, ValidationError, ConfigTextError)):
             return config_put_error(e, text, **{"model": model, **error_hooks})
         return bad(400, e)
+
+    def apply_errors(e: BaseException, filename: str, text: Optional[str], cfg: Any) -> list:
+        """Structured errors of an imported configuration that cannot be applied (#39): located in the imported
+        text (lines only when the importer returned the text), ``sheet`` = the uploaded file name, ``row`` /
+        ``column`` from the product's ``import_locate(filename, located_error)`` hook when it finds them."""
+        try:
+            src = text if text is not None else regen_text(cfg)
+        except Exception:  # noqa: BLE001 - best effort: no text, paths from the data only
+            src = None
+        located = locate_errors(e, src, **{"model": model_cls, **error_hooks})
+        out = []
+        for x in located:
+            if text is None:
+                x.line = x.column = None  # a regenerated text: its lines are not lines of the upload
+            detail = x.to_row_error(filename)
+            if import_locate is not None:
+                try:
+                    found = import_locate(filename, x)
+                except Exception:  # noqa: BLE001 - a failing hook must not hide the error itself
+                    found = None
+                if found:
+                    detail.row, detail.column = found
+            out.append(RowMessage(f"{filename}: {x.text()}", detail))
+        return out
 
     def save_target():  # read per request: save_config(path) may have moved the engine to a new file
         return config_path if config_path is not None else getattr(engine, "config_path", None)
@@ -625,7 +653,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                 await engine.reload(cfg, text if text is not None else regen_text(cfg))
             except Exception as e:
                 raise bad(400, "the imported configuration cannot be applied",
-                          errors=hook_errors(e, "config") if isinstance(e, ValidationError) else [str(e)]) from None
+                          errors=apply_errors(e, first.filename or "", text, cfg)) from None
             if msgs:
                 what += f", {len(msgs)} warning(s): " + "; ".join(msgs[:5]) + (" ..." if len(msgs) > 5 else "")
             engine.log_event("config", what)
@@ -753,16 +781,30 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                     raise text_error(e, text, item_model) from None
                 raise bad(400, e) from None
 
-        async def apply_devices(items: list, donor: Optional[str] = None) -> None:
+        async def apply_devices(items: list, donor: Optional[str] = None,
+                                item: Optional[tuple] = None) -> None:
             # set fields only; config_data keeps nested models edited in place (#17: set_running changes
             # config.simulation without marking the parent's field as set, pause / time_scale must survive)
             data = dict(config_data(engine.config))
             data[devices_attr] = items
+
+            def failed(e: BaseException) -> HTTPException:
+                # #39: errors of the whole config caused by one edited device (unit conflicts, unknown template,
+                # ...) are located like PUT /api/config ones, with lines of the device text when inside it
+                if item is None:
+                    return bad(400, e)
+                return config_put_error(e, None, data=data, item=item, **{"model": model_cls, **error_hooks})
+
             try:
                 cfg = model_cls.model_validate(data)
             except ValueError as e:
-                raise bad(400, e) from None
-            await apply(cfg, regen_text(cfg, donor))
+                raise failed(e) from None
+            try:
+                await engine.reload(cfg, regen_text(cfg, donor))
+            except HTTPException:
+                raise
+            except Exception as e:  # validation, behavior compile, bind errors: the old config keeps running
+                raise failed(e) from None
 
         async def device_create(request: Request):
             body = await json_object(request, "a device object")
@@ -863,7 +905,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             i, old = device_or_404(device)
             text = await text_body(request)
             try:
-                data = yaml.safe_load(text)
+                data = load_yaml(text)  # #39: a key given twice is an error, not "the last one wins"
             except yaml.YAMLError as e:
                 raise text_error(e, text, item_model) from None
             dev = parse_device(data, text)
@@ -871,7 +913,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             name_free(new, skip_index=i)
             items = [dump_item(d) for d in device_items()]
             items[i] = dev
-            await apply_devices(items)
+            await apply_devices(items, item=((devices_attr, i), text))
             engine.log_event("config", f"device {device} updated"
                                        + (f" (renamed to {new})" if new != device_key_of(old) else ""))
             return JSONResponse({"ok": True, "name": new})

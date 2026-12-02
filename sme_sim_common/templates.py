@@ -52,6 +52,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Generic, Iterable, List, Optional, Tuple, Type, TypeVar, Union
 
 import yaml
+
+from .config import load_yaml
 from pydantic import BaseModel, ValidationError
 
 Item = TypeVar("Item", bound=BaseModel)
@@ -300,7 +302,7 @@ class TemplateRegistry(Generic[Item]):
         files = sorted([*d.glob("*.yaml"), *d.glob("*.yml")]) if d.is_dir() else []
         for f in files:
             try:
-                t = self._user_template(yaml.safe_load(f.read_text(encoding="utf-8")), f)
+                t = self._user_template(load_yaml(f.read_text(encoding="utf-8")), f)  # duplicate keys refused (#39)
                 if t["name"] in loaded:
                     raise ValueError(f"template {t['name']!r} already defined in {loaded[t['name']]['path']}")
                 loaded[t["name"]] = t

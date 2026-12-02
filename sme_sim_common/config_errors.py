@@ -187,11 +187,24 @@ def error_hint(err: Dict[str, Any], loc: Sequence[Any] = (), message: str = "", 
 
 def locate_errors(exc: BaseException, text: Optional[str] = None, *, model: Optional[type] = None,
                   item_keys: Sequence[str] = ("name", "id"), locate: Optional[Locate] = None,
-                  hints: Optional[Hints] = None, extra: Optional[Extra] = None) -> List[LocatedError]:
+                  hints: Optional[Hints] = None, extra: Optional[Extra] = None, data: Any = None,
+                  item: Optional[Tuple[Sequence[Any], str]] = None) -> List[LocatedError]:
     """Turn a YAML / JSON syntax error or a pydantic ``ValidationError`` into :class:`LocatedError` items.
     ``text`` is the config source (for line numbers and list item names), ``model`` the root model (for "did you
     mean" hints); ``locate`` / ``hints`` / ``extra`` are the product hooks (module docstring). Other exceptions
-    become one item with ``str(exc)``."""
+    become one item with ``str(exc)``, located through ``locate`` when it finds them (and at ``exc.line`` /
+    ``exc.column`` when the exception carries them, :class:`~sme_sim_common.config.ConfigTextError`).
+
+    ``data``: the config data when there is no ``text`` for it (paths only). ``item``: ``(loc prefix, item text)``
+    for an error of a whole config built around one edited list item (``PUT /api/devices/{device}/config``,
+    sme-sim-common#39): paths are read from ``data``, lines from the item text for locations inside the prefix."""
+    from .config import DuplicateKeyError, load_yaml
+
+    if isinstance(exc, DuplicateKeyError):
+        mark = exc.problem_mark
+        return [LocatedError(f"duplicate key {exc.key!r} (first at line {exc.first_line})", line=mark.line + 1,
+                             column=mark.column + 1, hint="remove or rename one of them: a key may appear only once "
+                                                          "in a mapping")]
     if isinstance(exc, yaml.MarkedYAMLError):
         mark = exc.problem_mark or exc.context_mark
         what = " ".join(s for s in (exc.context, exc.problem) if s) or str(exc)
@@ -199,14 +212,18 @@ def locate_errors(exc: BaseException, text: Optional[str] = None, *, model: Opti
                              column=mark.column + 1 if mark else None, hint=YAML_SYNTAX_HINT)]
     if isinstance(exc, json.JSONDecodeError):
         return [LocatedError(f"JSON syntax error: {exc.msg}", line=exc.lineno, column=exc.colno)]
-    if not isinstance(exc, ValidationError):
-        return [LocatedError(str(exc))]
-    data, node = None, None
+    node = None
     if text is not None:
         try:
-            data, node = yaml.safe_load(text), yaml.compose(text)
+            data, node = load_yaml(text), yaml.compose(text)
         except yaml.YAMLError:
             data, node = None, None
+    item_data, item_node = None, None
+    if item is not None:
+        try:
+            item_data, item_node = load_yaml(item[1]), yaml.compose(item[1])
+        except yaml.YAMLError:
+            pass
 
     def where(msg: str, loc: Tuple[Any, ...]) -> Tuple[str, Optional[int]]:
         if not loc and locate is not None:
@@ -214,7 +231,26 @@ def locate_errors(exc: BaseException, text: Optional[str] = None, *, model: Opti
                 loc = tuple(locate(msg, data) or ())
             except Exception:  # best effort: a failing hook must not hide the error itself
                 loc = ()
-        return _walk(data, node, loc, item_keys) if loc else ("", None)
+        if not loc:
+            return "", None
+        if item is None:
+            return _walk(data, node, loc, item_keys)
+        path = _walk(data, None, loc, item_keys)[0]
+        prefix = [str(x) for x in item[0]]
+        if [str(x) for x in loc[:len(prefix)]] != prefix:
+            return path, None  # another item: no line in the edited text
+        rest = loc[len(prefix):]
+        line = _walk(item_data, item_node, rest, item_keys)[1] if rest else None
+        if line is None and item_node is not None:
+            line = item_node.start_mark.line + 1  # the item itself
+        return path, line
+
+    if not isinstance(exc, ValidationError):
+        msg = str(exc)
+        path, line = where(msg, ())
+        line = getattr(exc, "line", None) if line is None else line
+        column = getattr(exc, "column", None) if not path else None
+        return [LocatedError(msg, path=path, line=line, column=column, hint=error_hint({}, (), msg, hints=hints))]
 
     out: List[LocatedError] = []
     for err in exc.errors():
@@ -254,7 +290,7 @@ def load_file_checked(path: Union[str, Path], model_cls: type, **kw: Any) -> Any
     text = p.read_text(encoding="utf-8")
     try:
         return parse_text(text, model_cls, fmt="json" if p.suffix.lower() == ".json" else "yaml")
-    except (yaml.YAMLError, json.JSONDecodeError, ValidationError) as e:
+    except (yaml.YAMLError, ValueError) as e:  # JSONDecodeError, ValidationError and ConfigTextError are ValueErrors
         raise ConfigError(locate_errors(e, text, **{"model": model_cls, **kw})) from e
 
 
