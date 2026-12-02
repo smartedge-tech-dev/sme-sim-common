@@ -4,56 +4,11 @@ All notable changes to sme-sim-common are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [2.0.0rc4] - 2026-12-02
-
-### Added
-- `config_errors["locate"]` may return `{"loc": loc, "message": text}` to give the message shown at that location
-  as well (#58): a product whose messages carry its own owner chain (`"D1/AV2: <reason>"`) drops it there, so the
-  location is not said twice. Common still only drops a single `"<owner>: "` prefix itself. A plain `loc` works
-  as before.
-
-### Fixed
-- .json configs: a list item restored from `donor` (undo of a delete after other edits) keeps the donor's key
-  order instead of the product data's field order; keys not in the donor item come last (#57).
-
-### Product integration
-- Pin `sme-sim-common==2.0.0rc4`.
-- BACnet (sme-bacnet-sim#45): return `{"loc": ..., "message": <reason without "D1/AV2: ">}` from the
-  `config_errors["locate"]` hook (for a location that only reaches the device, keep `"AV2: <reason>"`).
-
-## [2.0.0rc3] - 2026-12-02
-
-### Added
-- Import error location gets this import's context (#55): an import hook may return a 4th item `locate`
-  (`locate(located_error)`, asked first), and `import_locate` / `BaseEngine.locate_import_error` get
-  `content={filename: bytes}` (the upload) when they accept that keyword. A locator may return
-  `(row, column)`, `(sheet, row, column)` or `{sheet?, row?, column?}`; `sheet` replaces the file name in
-  `error_details`. Existing hooks and locators work unchanged.
-
-### Product integration
-- Pin `sme-sim-common==2.0.0rc3`.
-- BACnet (sme-bacnet-sim#44): return `locate` from the Excel / EDE import hooks, mapping config paths to the
-  sheet / row / column (EDE: row) the parser read them from.
-
-## [2.0.0rc2] - 2026-12-02
-
-### Fixed
-- Undoing a device delete after other edits restores the device exactly as written, with its comments and the
-  blank lines above it, even when the product model coerces values or fills in defaults: the raw item of the
-  pre-delete text is re-inserted and `donor` matching compares through `yaml_normalize`; .json configs keep each
-  list item's own key order when items are deleted or restored (#52).
-- `PUT /api/config`: errors raised by the product's reload (build / bind errors, ValidationErrors) return located
-  `error_details` (path / line) like device config PUT and import; errors that cannot be located are unchanged
-  (#53).
-
-### Product integration
-- Pin `sme-sim-common==2.0.0rc2`. A product whose model coerces values needs `yaml_normalize` for #52 (already
-  required for coercing models).
-
-## [2.0.0rc1] - 2026-12-02
+## [2.0.0] - 2026-12-02
 
 Major version: products' released versions depend on `sme-sim-common<2`, so they never pick up this release.
 Products now pin the exact common version (`==X.Y.Z`; release candidates first, `==X.Y.ZrcN`).
+Release candidates 2.0.0rc1–rc4 were accepted by sme-modbus-sim, sme-bacnet-sim and sme-ocpp-sim.
 
 ### Breaking
 - `POST /api/simulation`: `running` must be a JSON boolean and `time_scale` a JSON number (`"false"`, `0`, `1`,
@@ -86,6 +41,15 @@ Products now pin the exact common version (`==X.Y.Z`; release candidates first, 
   changes and reloads the config.
 - `BaseEngine.text_edited_dirty()` (#43), `UndoStore.peek()` (#44), `make_behavior(..., schema=)` /
   `check_behavior_values(spec, schema)`: unknown parameters are checked against the product's behavior schema (#48).
+- Import error location gets this import's context (#55): an import hook may return a 4th item `locate`
+  (`locate(located_error)`, asked first), and `import_locate` / `BaseEngine.locate_import_error` get
+  `content={filename: bytes}` (the upload) when they accept that keyword. A locator may return
+  `(row, column)`, `(sheet, row, column)` or `{sheet?, row?, column?}`; `sheet` replaces the file name in
+  `error_details`. Existing hooks and locators work unchanged.
+- `config_errors["locate"]` may return `{"loc": loc, "message": text}` to give the message shown at that location
+  as well (#58): a product whose messages carry its own owner chain (`"D1/AV2: <reason>"`) drops it there, so the
+  location is not said twice. Common still only drops a single `"<owner>: "` prefix itself. A plain `loc` works
+  as before.
 
 ### Changed
 - Release workflow: after the PyPI upload it waits (up to 10 min) until `pip` sees the new version before it
@@ -143,9 +107,18 @@ Products now pin the exact common version (`==X.Y.Z`; release candidates first, 
 - `merge_yaml_text` edits flow mappings / flow sequences entry by entry (delete, insert, change, reorder),
   keeping brackets, spacing, quoting, comments and anchors (also `<<:`, `? key`, alias keys), instead of re-dumping
   the whole flow node (#50).
+- Undoing a device delete after other edits restores the device exactly as written, with its comments and the
+  blank lines above it, even when the product model coerces values or fills in defaults: the raw item of the
+  pre-delete text is re-inserted and `donor` matching compares through `yaml_normalize`; .json configs keep each
+  list item's own key order when items are deleted or restored (#52).
+- `PUT /api/config`: errors raised by the product's reload (build / bind errors, ValidationErrors) return located
+  `error_details` (path / line) like device config PUT and import; errors that cannot be located are unchanged
+  (#53).
+- .json configs: a list item restored from `donor` (undo of a delete after other edits) keeps the donor's key
+  order instead of the product data's field order; keys not in the donor item come last (#57).
 
 ### Product integration
-- Pin `sme-sim-common==2.0.0rc1` for acceptance, then `==2.0.0`.
+- Pin `sme-sim-common==2.0.0`.
 - `.json` config files (#29): save through `write_config_text` (it converts YAML to JSON for a `.json` path and
   refuses text with no JSON form). A product with its own save path (sme-ocpp-sim `write_back_checked`) must call
   it or do the same check.
@@ -166,6 +139,12 @@ Products now pin the exact common version (`==X.Y.Z`; release candidates first, 
   parameters, duplicate keys, empty config PUT or unknown import extensions need updating (see Breaking).
 - sme-bacnet-sim overrides `render_config_text`: accept `donor=` and pass it to `merge_yaml_text` so undo of a
   device delete keeps its lines after other edits (#28, sme-bacnet-sim#42).
+- Undo of a device delete (#52): a product whose model coerces values needs `yaml_normalize` (already required
+  for coercing models).
+- BACnet (sme-bacnet-sim#44): return `locate` from the Excel / EDE import hooks, mapping config paths to the
+  sheet / row / column (EDE: row) the parser read them from.
+- BACnet (sme-bacnet-sim#45): return `{"loc": ..., "message": <reason without "D1/AV2: ">}` from the
+  `config_errors["locate"]` hook (for a location that only reaches the device, keep `"AV2: <reason>"`).
 
 ## [1.5.1] - 2026-12-02
 
