@@ -197,7 +197,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                   create_hook=None, simulation_hook=None, import_hooks: Optional[dict] = None,
                   max_import_bytes: int = MAX_IMPORT_BYTES, device_capture_hook=None, device_restore_hook=None,
                   undo_store=None, behavior_schema: Optional[list] = None, behavior_targets_hook=None,
-                  behavior_apply_hook=None, behavior_validate_hook=None):
+                  behavior_apply_hook=None, behavior_validate_hook=None, config_errors: Optional[dict] = None):
     """FastAPI app with the standard routes; the product adds its protocol routes through ``product_routers``
     (FastAPI ``APIRouter`` objects, Starlette ``Router`` objects, or plain route objects; matched before the mounts).
     Their routes are flattened into ``app.routes`` (FastAPI ``APIRoute`` objects, dependency injection intact).
@@ -277,7 +277,11 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
     ``features`` maps a feature name to ``False`` to switch it off (default: on when its dependency is given).
     ``config_model`` defaults to ``type(engine.config)``, ``config_path`` to ``engine.config_path``.
     ``GET /`` serves ``static_dir/index.html`` with :data:`VERSION_TOKEN` replaced by the common version.
-    Errors are ``bad()`` exceptions rendered by :func:`error_response`.
+    Errors are ``bad()`` exceptions rendered by :func:`error_response`. A ``PUT /api/config`` /
+    ``PUT /api/devices/{device}/config`` body that does not parse or validate answers 400 with located errors
+    (:func:`sme_sim_common.config_errors.config_put_error`: ``detail`` / ``error`` one string, plus ``errors`` and
+    ``error_details`` with ``path`` / ``line``); ``config_errors`` (``{"locate": fn, "hints": fn, "extra": fn,
+    "item_keys": (...)}``, optional) is passed to :func:`~sme_sim_common.config_errors.locate_errors`.
     """
     import asyncio
     import json
@@ -293,6 +297,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
 
     from . import __version__ as common_version
     from .config import atomic_write_text, parse_text
+    from .config_errors import config_put_error
     from .undo import UndoConflict, UndoStore
     from .xlsx import RowError, RowMessage, XlsxUnavailable, error_details, pydantic_errors
     from .yaml_merge import config_data, merge_yaml_text
@@ -308,6 +313,13 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
         return [RowMessage(str(e), RowError(sheet=filename, message=str(e)))]
 
     model_cls = config_model or type(engine.config)
+    error_hooks = dict(config_errors or {})
+
+    def text_error(e: BaseException, text: str, model: Optional[type]) -> HTTPException:
+        """400 with located errors (#23) for a YAML syntax / validation error of a config text."""
+        if isinstance(e, (yaml.YAMLError, ValidationError)):
+            return config_put_error(e, text, **{"model": model, **error_hooks})
+        return bad(400, e)
 
     def save_target():  # read per request: save_config(path) may have moved the engine to a new file
         return config_path if config_path is not None else getattr(engine, "config_path", None)
@@ -407,7 +419,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
         try:
             cfg = parse_text(text, model_cls)
         except (yaml.YAMLError, ValueError) as e:  # pydantic ValidationError is a ValueError
-            raise bad(400, e) from None
+            raise text_error(e, text, model_cls) from None
         before = engine.config_text
         mask = getattr(engine, "yaml_mask", None)
         if isinstance(mask, str) and mask and mask in text:
@@ -659,12 +671,14 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             except (TypeError, ValueError, KeyError) as e:
                 raise bad(400, e) from None
 
-        def parse_device(data: Any) -> dict:
+        def parse_device(data: Any, text: Optional[str] = None) -> dict:
             if not isinstance(data, dict):
                 raise bad(400, "a device is a JSON / YAML object")
             try:
                 return dump_item(item_model.model_validate(data))
             except ValueError as e:
+                if text is not None:  # PUT /api/devices/{x}/config: located errors (#23)
+                    raise text_error(e, text, item_model) from None
                 raise bad(400, e) from None
 
         async def apply_devices(items: list) -> None:
@@ -760,11 +774,12 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
         async def device_config_put(request: Request):
             device = request.path_params["device"]
             i, old = device_or_404(device)
+            text = (await request.body()).decode("utf-8")
             try:
-                data = yaml.safe_load((await request.body()).decode("utf-8"))
+                data = yaml.safe_load(text)
             except yaml.YAMLError as e:
-                raise bad(400, f"invalid YAML: {e}") from None
-            dev = parse_device(data)
+                raise text_error(e, text, item_model) from None
+            dev = parse_device(data, text)
             new = dev.get(device_key)
             name_free(new, skip_index=i)
             items = [dump_item(d) for d in device_items()]
