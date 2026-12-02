@@ -184,9 +184,11 @@ class BaseEngine(abc.ABC):
     * ``stats_snapshot() -> dict | None``: per-interface counters pushed as ``{"type": "stats"}`` every
       ``stats_interval`` seconds while someone is subscribed (``None`` = no stats).
     * ``snapshot() -> dict`` (required): the full state for ``GET /api/state`` and ``/ws``.
-    * ``is_dirty() -> bool``: whether the running config differs from the saved file (default: compares
-      ``config_text`` with ``saved_text`` as parsed, model-normalised data; ``saved_text is None`` = never saved / no file = dirty). Override
-      to compare parsed models instead (e.g. masked secrets).
+    * ``is_dirty() -> bool``: whether the running *configuration* differs from the saved file (default: compares
+      ``config_text`` with ``saved_text`` as parsed, model-normalised data; ``saved_text is None`` = never saved /
+      no file = dirty). Override to compare parsed models instead (e.g. masked secrets). It only adds to
+      :attr:`dirty`: a comment / formatting-only edit (:meth:`mark_text_edited`) is decided by common and stays
+      dirty whatever the override returns (sme-sim-common#43).
 
     Unsaved-changes tracking: ``saved_text`` is the config text last known to be on disk (the loaded
     ``config_text`` at start when ``config_path`` is set, else ``None``). :meth:`reload` recomputes ``dirty``;
@@ -388,14 +390,11 @@ class BaseEngine(abc.ABC):
         normalised through ``type(config).model_validate(...).model_dump()``, so a re-dump that only changes
         formatting or spells out defaults (masking, ``to_yaml`` of a device edit) is not dirty. Falls back to the
         raw YAML data when validation fails, and to text comparison when the YAML does not parse. Comment-only
-        edits are flagged by the caller with :meth:`mark_text_edited` (``PUT /api/config`` does): from then on the
-        texts are compared as written until the next save (sme-sim-common#31)."""
+        edits are not this method's concern: :attr:`dirty` adds them itself (:meth:`text_edited_dirty`)."""
         if self.saved_text is None:
             return True
         if self.config_text == self.saved_text:
             return False
-        if self.__dict__.get("_text_edited"):
-            return True
         a, b = self._normalized(self.config_text), self._normalized(self.saved_text)
         if a is _UNPARSABLE or b is _UNPARSABLE:
             return True
@@ -433,10 +432,16 @@ class BaseEngine(abc.ABC):
 
     # ------------------------------------------------------------ unsaved changes
 
+    def text_edited_dirty(self) -> bool:
+        """Common's part of :attr:`dirty`: after :meth:`mark_text_edited` (a comment / formatting-only
+        ``PUT /api/config``) the texts are compared as written until the next save (sme-sim-common#31 / #43)."""
+        return bool(self.__dict__.get("_text_edited")) and self.config_text != self.saved_text
+
     @property
     def dirty(self) -> bool:
-        """True when Save would change the config file (see :meth:`is_dirty`)."""
-        return bool(self.is_dirty())
+        """True when Save would change the config file: :meth:`text_edited_dirty` (decided by common) or the
+        product's :meth:`is_dirty` (which can only add, never clear a text edit; sme-sim-common#43)."""
+        return self.text_edited_dirty() or bool(self.is_dirty())
 
     def _update_dirty(self) -> None:
         """Broadcast ``{"type": "dirty"}`` when ``dirty`` changed since the last broadcast."""

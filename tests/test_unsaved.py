@@ -202,3 +202,25 @@ def test_put_comment_only_then_back_to_saved_text_is_clean(client):
     assert c.get("/api/state").json()["dirty"] is False
     assert c.put("/api/config", content=YAML.replace("# site comment", "# again")).status_code == 200
     assert c.get("/api/state").json()["dirty"] is True
+
+
+def test_comment_only_put_is_dirty_whatever_the_product_is_dirty_says(tmp_path):
+    # #43: common decides the text-edited part itself; a product's is_dirty override (here: a model comparison
+    # that cannot see comments) only adds and cannot lose it
+    class ModelCompare(Engine):
+        def is_dirty(self):
+            return self.saved_text is None or self.config != parse_text(self.saved_text, Config)
+
+    f = tmp_path / "site.yaml"
+    f.write_text(YAML, encoding="utf-8")
+    e = ModelCompare(parse_text(YAML, Config), config_text=YAML, config_path=f)
+    with TestClient(make_base_app(e, manage_engine=False)) as c:
+        assert c.put("/api/config", content=YAML.replace("# site comment", "# edited comment")).status_code == 200
+        assert e.is_dirty() is False and c.get("/api/state").json()["dirty"] is True
+        assert c.put("/api/config", content=YAML).status_code == 200  # the saved text back: clean
+        assert c.get("/api/state").json()["dirty"] is False
+        assert c.put("/api/config", content=YAML.replace("# site comment", "# again")).status_code == 200
+        assert c.post("/api/config/save").status_code == 200
+        assert c.get("/api/state").json()["dirty"] is False
+        assert c.put("/api/config", content=YAML.replace("pcs1", "zz")).status_code == 200  # the product adds
+        assert c.get("/api/state").json()["dirty"] is True

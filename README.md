@@ -177,7 +177,9 @@ subclass, or a hook passed to `make_base_app`. Implement one only when the case 
   every engine): not overridden but used. Common's read-modify-write routes (config PUT / import / save, device
   edits, undo, behavior PUT) hold it; a product route that reads `engine.config` / `config_text`, changes it and
   reloads must run under `async with engine.config_lock:` too, or concurrent edits overwrite each other (#42).
-- `BaseEngine.is_dirty()`: when "differs from the saved file" needs another comparison (e.g. masked secrets).
+- `BaseEngine.is_dirty()`: when "the configuration differs from the saved file" needs another comparison
+  (e.g. masked secrets). It only adds to `dirty`: common decides comment / formatting-only edits itself
+  (`dirty = text_edited_dirty() or is_dirty()`), so an override never needs to check `_text_edited` (#43).
 - `make_base_app(behavior_targets_hook=...)`: which points of a device take a behavior, and which types (see
   Extension points).
 - `make_base_app(config_errors={"locate", "hints", "extra"})`: model-level errors without a `loc`, product
