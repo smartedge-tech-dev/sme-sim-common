@@ -308,3 +308,26 @@ def test_a_failing_hook_locate_keeps_the_error():
     eng, c = _client(model=Config, import_hooks={".yaml": hook})
     r = c.post("/api/config/import", files={"file": ("s.yaml", io.BytesIO(b"x"))})
     assert r.status_code == 400 and r.json()["error_details"][0]["sheet"] == "s.yaml"
+
+
+# ---- #58: the product's locate hook can also give the message shown at the location (its own owner prefix out)
+
+def test_locate_hook_can_rewrite_the_message():
+    from sme_sim_common.config_errors import locate_errors
+
+    data_text = "devices:\n  - name: D1\n    unit: 1\n"
+
+    def locate(msg, data):
+        owner, _, rest = msg.partition(": ")
+        if owner == "D1/AV2":
+            return {"loc": ("devices", 0), "message": rest}
+        if owner == "D1/X":
+            return {"loc": ("devices", 0)}  # no message: the original is kept
+        return None
+    e = locate_errors(ValueError("D1/AV2: bad value"), data_text, model=Config, locate=locate)[0]
+    assert e.text() == "line 2: devices[D1]: bad value"
+    e = locate_errors(ValueError("D1/X: other"), data_text, model=Config, locate=locate)[0]
+    assert e.message == "D1/X: other" and e.path == "devices[D1]"
+    # a plain loc keeps working, and the single-owner prefix is still dropped
+    e = locate_errors(ValueError("D1: boom"), data_text, model=Config, locate=lambda m, d: ("devices", 0))[0]
+    assert e.message == "boom"

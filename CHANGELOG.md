@@ -4,6 +4,23 @@ All notable changes to sme-sim-common are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.0.0rc4] - 2026-12-02
+
+### Added
+- `config_errors["locate"]` may return `{"loc": loc, "message": text}` to give the message shown at that location
+  as well (#58): a product whose messages carry its own owner chain (`"D1/AV2: <reason>"`) drops it there, so the
+  location is not said twice. Common still only drops a single `"<owner>: "` prefix itself. A plain `loc` works
+  as before.
+
+### Fixed
+- .json configs: a list item restored from `donor` (undo of a delete after other edits) keeps the donor's key
+  order instead of the product data's field order; keys not in the donor item come last (#57).
+
+### Product integration
+- Pin `sme-sim-common==2.0.0rc4`.
+- BACnet (sme-bacnet-sim#45): return `{"loc": ..., "message": <reason without "D1/AV2: ">}` from the
+  `config_errors["locate"]` hook (for a location that only reaches the device, keep `"AV2: <reason>"`).
+
 ## [2.0.0rc3] - 2026-12-02
 
 ### Added

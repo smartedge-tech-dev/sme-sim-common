@@ -10,7 +10,10 @@ be located is reported without one.
 Generic parts only. Product specific knowledge comes in through plain function parameters:
 
 * ``locate(message, data) -> loc | None``: the pydantic-style ``loc`` of a model-level error without one (e.g.
-  ``"device 'x' overlaps ..."`` -> ``("devices", 3)``), found from the names in its message.
+  ``"device 'x' overlaps ..."`` -> ``("devices", 3)``), found from the names in its message. It may instead
+  return ``{"loc": loc, "message": text}`` (#58) to also give the message shown at that location, e.g. without
+  a product's own owner prefix (``"D1/AV2: bad"`` -> ``"bad"``) that the readable path already says; a missing
+  or empty ``message`` keeps the original one.
 * ``hints(err, loc, message) -> str | None``: a product hint, tried before the generic ones (``err`` is the
   pydantic error dict, ``{}`` for ``extra`` problems).
 * ``extra(data) -> [message, ...]``: further problems found on the parsed data (e.g. checks pydantic would only
@@ -252,12 +255,22 @@ def _locate_errors(exc: BaseException, text: Optional[str] = None, *, model: Opt
         except yaml.YAMLError:
             pass
 
-    def where(msg: str, loc: Tuple[Any, ...]) -> Tuple[str, Optional[int]]:
+    def where(msg: str, loc: Tuple[Any, ...]) -> Tuple[str, Optional[int], str]:
         if not loc and locate is not None:
             try:
-                loc = tuple(locate(msg, data) or ())
+                found = locate(msg, data)
+                if isinstance(found, dict):  # #58: {"loc": ..., "message": ...}
+                    text_ = found.get("message")
+                    if isinstance(text_, str) and text_.strip():
+                        msg = text_
+                    found = found.get("loc")
+                loc = tuple(found or ())
             except Exception:  # best effort: a failing hook must not hide the error itself
                 loc = ()
+        path, line = place(loc)
+        return path, line, msg
+
+    def place(loc: Tuple[Any, ...]) -> Tuple[str, Optional[int]]:
         if not loc:
             return "", None
         if item is None:
@@ -273,8 +286,7 @@ def _locate_errors(exc: BaseException, text: Optional[str] = None, *, model: Opt
         return path, line
 
     if not isinstance(exc, ValidationError):
-        msg = str(exc)
-        path, line = where(msg, ())
+        path, line, msg = where(str(exc), ())
         line = getattr(exc, "line", None) if line is None else line
         column = getattr(exc, "column", None) if not path else None
         return [LocatedError(msg, path=path, line=line, column=column, hint=error_hint({}, (), msg, hints=hints))]
@@ -283,7 +295,7 @@ def _locate_errors(exc: BaseException, text: Optional[str] = None, *, model: Opt
     for err in exc.errors():
         loc = tuple(err.get("loc") or ())
         msg = str(err.get("msg", "")).removeprefix("Value error, ")
-        path, line = where(msg, loc)
+        path, line, msg = where(msg, loc)
         out.append(LocatedError(msg, path=path, loc_path=".".join(str(x) for x in loc), line=line,
                                 hint=error_hint(err, loc, msg, model=model, hints=hints)))
     if extra is not None:
@@ -295,8 +307,8 @@ def _locate_errors(exc: BaseException, text: Optional[str] = None, *, model: Opt
         for msg in more:
             if msg in seen:
                 continue
-            path, line = where(msg, ())
-            le = LocatedError(msg, path=path, line=line, hint=error_hint({}, (), msg, hints=hints))
+            path, line, shown = where(msg, ())
+            le = LocatedError(shown, path=path, line=line, hint=error_hint({}, (), msg, hints=hints))
             if le.message in seen:  # same problem as a pydantic one once the owner prefix is dropped
                 continue
             seen.update((msg, le.message))
