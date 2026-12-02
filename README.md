@@ -170,9 +170,15 @@ subclass, or a hook passed to `make_base_app`. Implement one only when the case 
   `simulation.running` / `time_scale` itself or your import hooks rebuild the simulation block: return the keys
   set on purpose (marks from `mark_clock_deliberate` and an import's own clock are added by common), so they are written even when equal to the run-time value (#30).
   `mark_clock_deliberate(keys)` before the re-render still works as a call-site alternative.
-- `BaseEngine.locate_import_error(filename, located_error) -> (row, column) | None`: when your importer knows
-  which row / column of the uploaded file produced a config path (#39); `make_base_app(import_locate=...)` takes
-  precedence when given.
+- Import error location (#39, #55): when your importer knows which sheet / row / column of the uploaded file
+  produced a config path, give common a locator; its result fills `sheet` / `row` / `column` of the
+  `error_details` item of an apply error (`(row, column)`, `(sheet, row, column)` or `{sheet?, row?, column?}`;
+  `sheet` replaces the file name; `None` = not found). Preferred: the import hook returns it as its 4th item,
+  `(config, messages, config_text | None, locate)` with `locate(located_error)`, built from this import's own
+  parse, so concurrent imports never share a mapping. Otherwise
+  `BaseEngine.locate_import_error(filename, located_error, content=None)` (or `make_base_app(import_locate=...)`,
+  which takes precedence); `content` is this upload as `{filename: bytes}` and is passed only when the locator
+  accepts that keyword. Never cache "the last import" in the product.
 - `engine.config_lock` (also `app.state.config_lock`; a reentrant `ConfigEditLock`, created by common for
   every engine): not overridden but used. Common's read-modify-write routes (config PUT / import / save, device
   edits, undo, behavior PUT) hold it; a product route that reads `engine.config` / `config_text`, changes it and

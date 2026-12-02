@@ -358,12 +358,16 @@ class BaseEngine(abc.ABC):
             if sim is None or getattr(sim, k, None) != getattr(self, k):
                 keys.discard(k)
 
-    def locate_import_error(self, filename: str, located_error: Any) -> Optional[tuple]:
-        """Product interface (sme-sim-common#39): ``(row, column)`` in the uploaded file ``filename`` of an error of
-        an imported configuration that cannot be applied (a :class:`~sme_sim_common.config_errors.LocatedError`
-        with ``path`` / ``line``), or ``None``. Used by ``POST /api/config/import`` when ``make_base_app`` gets no
-        ``import_locate``. Override when your import hooks know which row / cell produced a config path. Default:
-        ``None`` (the error keeps ``sheet`` = file name, no row / column)."""
+    def locate_import_error(self, filename: str, located_error: Any,
+                            content: Optional[Dict[str, bytes]] = None) -> Any:
+        """Product interface (sme-sim-common#39, #55): where in the uploaded file ``filename`` an error of an
+        imported configuration that cannot be applied (a :class:`~sme_sim_common.config_errors.LocatedError` with
+        ``path`` / ``line``) comes from: ``(row, column)``, ``(sheet, row, column)``, a dict with any of ``sheet`` /
+        ``row`` / ``column``, or ``None``. ``content`` is this upload (``{filename: bytes}``, every ``file`` part);
+        an override may leave the keyword out. Used by ``POST /api/config/import`` when ``make_base_app`` gets no
+        ``import_locate`` and the import hook returned no ``locate`` of its own (the hook's 4th item, preferred: it
+        already has this import's mapping). Default: ``None`` (the error keeps ``sheet`` = file name, no row /
+        column)."""
         return None
 
     def _install(self, state: Any) -> None:

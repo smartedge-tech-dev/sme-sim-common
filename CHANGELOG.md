@@ -4,6 +4,20 @@ All notable changes to sme-sim-common are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.0.0rc3] - 2026-12-02
+
+### Added
+- Import error location gets this import's context (#55): an import hook may return a 4th item `locate`
+  (`locate(located_error)`, asked first), and `import_locate` / `BaseEngine.locate_import_error` get
+  `content={filename: bytes}` (the upload) when they accept that keyword. A locator may return
+  `(row, column)`, `(sheet, row, column)` or `{sheet?, row?, column?}`; `sheet` replaces the file name in
+  `error_details`. Existing hooks and locators work unchanged.
+
+### Product integration
+- Pin `sme-sim-common==2.0.0rc3`.
+- BACnet (sme-bacnet-sim#44): return `locate` from the Excel / EDE import hooks, mapping config paths to the
+  sheet / row / column (EDE: row) the parser read them from.
+
 ## [2.0.0rc2] - 2026-12-02
 
 ### Fixed
