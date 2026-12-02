@@ -119,7 +119,9 @@ def atomic_write_text(path: Union[str, Path], text: str, encoding: str = "utf-8"
 
 
 def _as_json_text(text: str) -> str:
-    """``text`` when it is JSON already, else its YAML data as indented JSON (``ValueError`` if impossible)."""
+    """``text`` when it is JSON already, else its YAML data as indented JSON (``ValueError`` if impossible: not
+    YAML, non-string keys, NaN / infinity, values without a JSON form). Used on save and when ``PUT /api/config``
+    or an import gives a non-JSON text for a ``.json`` config file (sme-sim-common#29)."""
     body = text[1:] if text.startswith("﻿") else text
     try:
         json.loads(body)
@@ -136,8 +138,21 @@ def _as_json_text(text: str) -> str:
             return v.isoformat()
         raise TypeError(f"{type(v).__name__} is not JSON serializable")
 
-    try:
-        out = json.dumps(data if data is not None else {}, indent=2, ensure_ascii=False, default=iso)
+    def check_keys(v: Any, where: str) -> None:
+        # JSON object keys are strings: a YAML key 1 / true / null would silently become "1" / "true" / "null"
+        if isinstance(v, dict):
+            for k, x in v.items():
+                if not isinstance(k, str):
+                    raise ValueError(f"the configuration cannot be saved as JSON: key {k!r} at {where} is not a "
+                                     f"string")
+                check_keys(x, f"{where}.{k}")
+        elif isinstance(v, list):
+            for i, x in enumerate(v):
+                check_keys(x, f"{where}[{i}]")
+
+    check_keys(data, "$")
+    try:  # allow_nan=False: .nan / .inf have no JSON spelling
+        out = json.dumps(data if data is not None else {}, indent=2, ensure_ascii=False, default=iso, allow_nan=False)
     except (TypeError, ValueError) as e:
         raise ValueError(f"the configuration cannot be saved as JSON: {e}") from None
     return out + "\n"

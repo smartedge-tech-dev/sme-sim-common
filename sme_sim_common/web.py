@@ -300,6 +300,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
     from .config_errors import config_put_error
     from .undo import UndoConflict, UndoStore
     from .xlsx import RowError, RowMessage, XlsxUnavailable, error_details, pydantic_errors
+    from .config import _as_json_text
     from .engine import clock_as_written
     from .yaml_merge import config_data, merge_yaml_text
 
@@ -392,6 +393,24 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                                mask=getattr(engine, "yaml_mask", None),
                                normalize=getattr(engine, "yaml_normalize", None), donor=donor)
 
+    def json_text(text: Optional[str]) -> Optional[str]:
+        # #29: a .json config file is read back as JSON, so a YAML text given for it (PUT /api/config, an import)
+        # becomes JSON when accepted, not only on save: config_text never holds YAML for a .json file
+        target = save_target()
+        if text is None or target is None or Path(target).suffix.lower() != ".json":
+            return text
+        try:
+            out = _as_json_text(text)
+        except ValueError as e:
+            raise bad(400, f"{Path(target).name} is a JSON file and this text cannot be written as JSON: {e}") from None
+        if out is text:  # JSON already: kept as written
+            return text
+        try:  # laid out like the current JSON text (key order, indent; unchanged data = that text)
+            json.loads(engine.config_text.lstrip(chr(0xFEFF)))
+            return merge_yaml_text(engine.config_text, json.loads(out))
+        except ValueError:
+            return out
+
     async def apply(cfg, text: Optional[str] = None) -> None:
         try:
             await engine.reload(cfg, text)
@@ -431,6 +450,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             cfg = parse_text(text, model_cls)
         except (yaml.YAMLError, ValueError) as e:  # pydantic ValidationError is a ValueError
             raise text_error(e, text, model_cls) from None
+        text = json_text(text)
         before = engine.config_text
         mask = getattr(engine, "yaml_mask", None)
         if isinstance(mask, str) and mask and mask in text:
@@ -567,6 +587,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             msgs = [str(m) for m in raw]
             if cfg is None:
                 raise bad(400, f"{len(msgs)} error(s) in {first.filename or 'the workbook'}", errors=raw)
+            text = json_text(text)
             before = engine.config_text  # unmasked original text (comments kept) for the undo
             try:
                 await engine.reload(cfg, text if text is not None else regen_text(cfg))

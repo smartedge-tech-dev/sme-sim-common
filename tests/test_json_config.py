@@ -98,3 +98,33 @@ def test_json_engine_without_text_renders_json(tmp_path):
     f.write_text(JSON_TEXT, encoding="utf-8")
     eng = Engine(load_file(f, Config), config_path=f)  # product passing text=None for a .json file
     assert json.loads(eng.config_text)["devices"][0]["name"] == "a"
+
+
+def test_yaml_put_into_a_json_config_is_json_at_once(client):
+    # #29: the PUT text is converted when accepted, laid out like the current JSON text, not only on save
+    c, eng, f = client
+    assert c.put("/api/config", content="# yaml\n" + NEW_YAML).status_code == 200
+    assert json.loads(eng.config_text)["devices"] == [{"name": "z", "unit": 9}]
+    assert '\n    "devices": [' in eng.config_text  # indent of the current text
+    back = "devices:\n  - {unit: 1, name: a}\n  - {unit: 2, name: b}\nsimulation: {tick_seconds: 0.1}\n"
+    assert c.put("/api/config", content=JSON_TEXT).status_code == 200  # JSON is kept as written
+    assert eng.config_text == JSON_TEXT
+    assert c.put("/api/config", content=back).status_code == 200
+    assert eng.config_text == JSON_TEXT and not eng.dirty  # same data: the JSON text itself
+
+
+def test_yaml_import_into_a_json_config_is_json_at_once(client):
+    c, eng, f = client
+    assert c.post("/api/config/import", files={"file": ("n.yaml", NEW_YAML.encode())}).status_code == 200
+    assert json.loads(eng.config_text)["devices"] == [{"name": "z", "unit": 9}]
+
+
+def test_put_without_a_json_form_is_rejected(client):
+    # #29: NaN has no JSON spelling: 400 with the reason, the running config is untouched
+    c, eng, f = client
+    r = c.put("/api/config", content="devices:\n  - name: a\n    points:\n      - {name: p, value: .nan}\n")
+    assert r.status_code == 400
+    assert "site.json is a JSON file" in r.text and "JSON" in r.text
+    assert eng.config_text == JSON_TEXT
+    with pytest.raises(ValueError, match="not a string"):
+        write_config_text(f, "a:\n  1: x\n")
