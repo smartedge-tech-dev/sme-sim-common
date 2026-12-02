@@ -167,3 +167,73 @@ def test_import_apply_failure_uses_the_engine_locate_method_without_a_param():
                                  import_locate=lambda f, e: (2, "name")))
     d = c.post("/api/config/import", files={"file": ("s.yaml", io.BytesIO(b"x"))}).json()["error_details"]
     assert (d[0]["row"], d[0]["column"]) == (2, "name")
+
+
+# ---- #53: build errors raised by engine.reload on a whole-config PUT are located like parse errors
+
+PUT_TEXT = ("devices:\n  - name: a\n    unit: 1\n  - name: b\n    unit: 2\n    points:\n      - name: p\n"
+            "        value: 9\n")
+
+
+class _NestedBuildErrorEngine(Engine):
+    """Reload fails with a pydantic ValidationError whose ``loc`` points at a nested device field."""
+
+    def _build(self, config):
+        from pydantic import ValidationError
+        for i, d in enumerate(config.devices):
+            for j, p in enumerate(d.points):
+                if p.value > 5:
+                    raise ValidationError.from_exception_data("Config", [
+                        {"type": "value_error", "loc": ("devices", i, "points", j, "value"), "input": p.value,
+                         "ctx": {"error": ValueError(f"value {p.value} out of range")}}])
+        return super()._build(config)
+
+
+class _UnlocatableEngine(Engine):
+    def _build(self, config):
+        if len(config.devices) > 2:
+            raise RuntimeError("controller bind failed")
+        return super()._build(config)
+
+
+def _put_client(engine_cls, **kw):
+    eng = engine_cls(parse_text(TEXT, Config), config_text=TEXT)
+    return eng, TestClient(make_base_app(eng, manage_engine=False, config_model=Config, **kw))
+
+
+def test_config_put_reload_validation_error_has_path_and_line():
+    eng, c = _put_client(_NestedBuildErrorEngine)
+    r = c.put("/api/config", content=PUT_TEXT.encode())
+    body = r.json()
+    assert r.status_code == 400 and eng.config_text == TEXT
+    assert body["error_details"] == [{"sheet": "config", "message": "value 9.0 out of range",
+                                      "path": "devices[b].points[p].value", "line": 8}]
+    assert body["error"] == body["detail"] and body["error"].startswith("line 8: devices[b].points[p].value:")
+    assert body["errors"] == [body["error"]]
+
+
+def test_config_put_reload_error_located_by_the_locate_hook():
+    eng, c = _put_client(Engine, config_errors=HOOKS)
+    text = "devices:\n  - name: a\n  # the new one\n  - name: boom\n    unit: 3\n"
+    d = c.put("/api/config", content=text.encode()).json()["error_details"]
+    assert d == [{"sheet": "config", "message": "device boom cannot be built", "path": "devices[boom]", "line": 4}]
+    assert eng.config_text == TEXT
+
+
+def test_config_put_reload_error_in_a_masked_text_is_located_in_the_sent_text():
+    eng, c = _put_client(Engine, config_errors=HOOKS)
+    eng.yaml_mask = "***"
+    text = "devices:\n  - name: a\n    description: '***'\n  - name: boom\n"
+    d = c.put("/api/config", content=text.encode()).json()["error_details"]
+    assert d[0]["path"] == "devices[boom]" and d[0]["line"] == 4
+
+
+def test_config_put_reload_error_that_cannot_be_located_is_unchanged():
+    eng, c = _put_client(_UnlocatableEngine, config_errors=HOOKS)
+    r = c.put("/api/config", content=b"devices:\n  - name: a\n  - name: b\n  - name: c\n")
+    body = r.json()
+    assert r.status_code == 400 and body["error"] == body["detail"] == "controller bind failed"
+    assert "error_details" not in body and "errors" not in body
+    eng2, c2 = _put_client(Engine)  # no locate hook: a plain build error stays a plain 400 as before
+    body = c2.put("/api/config", content=b"devices: [{name: boom}]").json()
+    assert body["error"] == "device boom cannot be built" and "error_details" not in body

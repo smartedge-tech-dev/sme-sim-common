@@ -307,7 +307,8 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
     ``PUT /api/devices/{device}/config`` body that does not parse or validate answers 400 with located errors
     (:func:`sme_sim_common.config_errors.config_put_error`: ``detail`` / ``error`` one string, plus ``errors`` and
     ``error_details`` with ``path`` / ``line``); ``config_errors`` (``{"locate": fn, "hints": fn, "extra": fn,
-    "item_keys": (...)}``, optional) is passed to :func:`~sme_sim_common.config_errors.locate_errors`.
+    "item_keys": (...)}``, optional) is passed to :func:`~sme_sim_common.config_errors.locate_errors`. An error
+    raised by ``engine.reload`` for a ``PUT /api/config`` text is located the same way when it can be (#53).
     """
     import asyncio
     import json
@@ -493,13 +494,29 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
         run.__name__, run.__doc__ = fn.__name__, fn.__doc__
         return run
 
-    async def apply(cfg, text: Optional[str] = None) -> None:
+    def reload_error(e: BaseException, source: Optional[str]) -> HTTPException:
+        """400 for an error raised by ``engine.reload`` of a whole config text (#53): located like a parse /
+        validation error of that text (``error_details`` with ``path`` / ``line``, see :func:`text_error`) when
+        the error can be located there (a pydantic ``loc``, the ``config_errors`` ``locate`` hook, an exception
+        carrying ``line``); otherwise the plain ``bad(400, e)`` as before."""
+        if source is not None:
+            try:
+                http = config_put_error(e, source, **{"model": model_cls, **error_hooks})
+            except Exception:  # noqa: BLE001 - best effort: locating must never hide the error itself
+                http = None
+            if http is not None and any(m.detail.path or m.detail.line for m in http.import_errors):
+                return http
+        return bad(400, e)
+
+    async def apply(cfg, text: Optional[str] = None, source: Optional[str] = None) -> None:
+        """``engine.reload(cfg, text)``; a failure is a 400 and the old config keeps running. ``source``: the
+        config text the user sent, to locate the failure in (#53)."""
         try:
             await engine.reload(cfg, text)
         except HTTPException:
             raise
         except Exception as e:  # validation, behavior compile, bind errors: the old config keeps running
-            raise bad(400, e) from None
+            raise reload_error(e, source) from None
 
     # ---- core
 
@@ -534,15 +551,16 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             cfg = parse_text(text, model_cls)
         except (yaml.YAMLError, ValueError) as e:  # pydantic ValidationError is a ValueError
             raise text_error(e, text, model_cls) from None
+        sent = text  # #53: reload errors are located in the text as sent (before json_text)
         text = json_text(text)
         before = engine.config_text
         mask = getattr(engine, "yaml_mask", None)
         if isinstance(mask, str) and mask and mask in text:
             # #21: a text carrying masked secrets never becomes config_text; the product unmasks the model and the
             # text is re-rendered from it (layout of the current text kept)
-            await apply(cfg, None)
+            await apply(cfg, None, source=sent)
             return JSONResponse({"ok": True})
-        await apply(cfg, text)
+        await apply(cfg, text, source=sent)
         if text != before and _same_yaml(text, before):
             # comment / formatting-only edit: invisible to the parsed comparison. mark_text_edited keeps saved_text,
             # so putting the saved text back is clean again (#31); engines without it fall back to mark_dirty
