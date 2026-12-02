@@ -6,8 +6,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [1.5.0] - 2026-12-02
-
 ### Added
 - Layout-preserving YAML write-back (#21). `sme_sim_common.yaml_merge.merge_yaml_text(base_text, new_data,
   keys=None, *, mask=None)` returns YAML for `new_data` in which only the nodes whose value changed are rewritten:
