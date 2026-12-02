@@ -98,9 +98,9 @@ def test_json_text_lines_and_json_syntax_error():
     _, errs = _errors(text)
     assert errs[0].path == "devices[a].bogus" and errs[0].line == 5
     with pytest.raises(json.JSONDecodeError) as ei:
-        json.loads('{\n  "a": 1,\n}')
+        json.loads('{\n  "a": 1,\n  "b" 2\n}')  # missing ':' (same position on every Python; a trailing comma is not)
     (e,) = locate_errors(ei.value)
-    assert e.line == 3 and e.message.startswith("JSON syntax error")
+    assert e.line == ei.value.lineno == 3 and e.message.startswith("JSON syntax error")
 
 
 def test_yaml_syntax_error_line_and_column():
