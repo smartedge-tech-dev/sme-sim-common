@@ -28,7 +28,7 @@ import yaml
 from .config import dump_yaml, write_config_text
 from .yaml_merge import config_data, merge_yaml_text
 
-__all__ = ["EngineProtocol", "BaseEngine", "clock_as_written"]
+__all__ = ["EngineProtocol", "BaseEngine", "clock_as_written", "deliberate_clock_keys"]
 
 log = logging.getLogger("sme_sim_common.engine")
 
@@ -64,6 +64,18 @@ def clock_as_written(data: Any, base: str, runtime: Dict[str, Any]) -> Any:
     else:
         del data["simulation"]
     return data
+
+def deliberate_clock_keys(config: Any, current: Any) -> set:
+    """The ``simulation.running`` / ``time_scale`` keys a config built from user data (an import without text)
+    sets itself (sme-sim-common#30): those in the ``model_fields_set`` of its own ``simulation`` object. A config
+    sharing the engine's ``simulation`` object (device edits, undo) carries none: that object holds the run-time
+    mirror."""
+    sim = getattr(config, "simulation", None)
+    if sim is None or sim is getattr(current, "simulation", None):
+        return set()
+    fields = getattr(sim, "model_fields_set", None) or ()
+    return {k for k in ("running", "time_scale") if k in fields}
+
 
 @runtime_checkable
 class EngineProtocol(Protocol):
@@ -235,16 +247,26 @@ class BaseEngine(abc.ABC):
         keys = self.__dict__.get("_clock_keys")
         if not keys:
             return data
-        return clock_as_written(data, base, {k: getattr(self, k) for k in keys})
+        marked = self.__dict__.get("_clock_marked") or ()
+        return clock_as_written(data, base, {k: getattr(self, k) for k in keys if k not in marked})
+
+    def mark_clock_deliberate(self, keys: Any) -> None:
+        """The next re-render writes these ``simulation`` keys as the config has them even when they equal the
+        run-time value (a deliberate structured change, sme-sim-common#30), and the next :meth:`reload` /
+        :meth:`config_changed` drops them from the run-time record. Call before that reload / config_changed."""
+        self.__dict__["_clock_marked"] = set(keys)
 
     def _forget_clock_keys(self, text: Optional[str]) -> None:
         """Reset the record of :meth:`set_running` after the config was replaced (sme-sim-common#30): all of it when
         ``text`` is a user-provided text (``PUT /api/config``, an import or undo restoring a text: its clock is the
         file's), else the keys the new config sets to something other than the run-time value (a deliberate
         structured change, written by :meth:`render_config_text`). Call before :meth:`_sync_simulation`."""
+        marked = self.__dict__.pop("_clock_marked", None) or ()
         keys = self.__dict__.get("_clock_keys")
         if not keys:
             return
+        for k in marked:  # written on purpose: the text now holds them
+            keys.discard(k)
         rendered = self.__dict__.pop("_rendered_text", None)
         if text is not None and text != rendered:
             keys.clear()

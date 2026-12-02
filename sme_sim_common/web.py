@@ -317,7 +317,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
     from .undo import UndoConflict, UndoStore
     from .xlsx import RowError, RowMessage, XlsxUnavailable, error_details, pydantic_errors
     from .config import _as_json_text
-    from .engine import clock_as_written
+    from .engine import clock_as_written, deliberate_clock_keys
     from .yaml_merge import config_data, merge_yaml_text
 
     def hook_errors(e: BaseException, filename: str) -> list:
@@ -413,7 +413,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             raise bad(400, f"expected {what}")
         return data
 
-    def regen_text(cfg, donor: Optional[str] = None) -> str:
+    def regen_text(cfg, donor: Optional[str] = None, deliberate: Any = ()) -> str:
         """config_text for ``cfg`` keeping the layout of the current text (#21): the engine's own
         ``render_config_text`` when it has one (BaseEngine), else the set fields merged with the engine's
         ``yaml_identity_keys`` / ``yaml_mask``. ``donor``: older text whose list items are copied as written when
@@ -427,7 +427,8 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
         keys = getattr(engine, "_clock_keys", None)
         if keys is None and hasattr(engine, "set_running"):
             keys = ("running", "time_scale")
-        runtime = {k: getattr(engine, k) for k in (keys or ()) if hasattr(engine, k)}
+        # ``deliberate``: clock keys the new config sets on purpose (an import, see deliberate_clock_keys): written
+        runtime = {k: getattr(engine, k) for k in (keys or ()) if hasattr(engine, k) and k not in deliberate}
         data = clock_as_written(config_data(cfg), engine.config_text, runtime)
         return merge_yaml_text(engine.config_text, data, getattr(engine, "yaml_identity_keys", None),
                                mask=getattr(engine, "yaml_mask", None),
@@ -649,9 +650,14 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                 raise bad(400, f"{len(msgs)} error(s) in {first.filename or 'the workbook'}", errors=raw)
             text = json_text(text)
             before = engine.config_text  # unmasked original text (comments kept) for the undo
+            marked = deliberate_clock_keys(cfg, engine.config) if text is None else set()
+            mark = getattr(engine, "mark_clock_deliberate", None)
+            if marked and callable(mark):
+                mark(marked)  # #30: the import's own clock is written even when it equals the run-time value
             try:
-                await engine.reload(cfg, text if text is not None else regen_text(cfg))
+                await engine.reload(cfg, text if text is not None else regen_text(cfg, deliberate=marked))
             except Exception as e:
+                engine.__dict__.pop("_clock_marked", None)
                 raise bad(400, "the imported configuration cannot be applied",
                           errors=apply_errors(e, first.filename or "", text, cfg)) from None
             if msgs:

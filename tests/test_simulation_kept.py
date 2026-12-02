@@ -182,3 +182,21 @@ def test_clock_never_leaks_through_the_merge_fallback(text):
     inner.config.simulation.time_scale = 2.0  # a deliberate change differing from the run-time value is written
     assert c.post("/api/devices", json={"name": "d", "unit": 4}).status_code == 200
     assert _sim_block(inner.config_text) == {**(want or {}), "time_scale": 2.0}
+
+@pytest.mark.parametrize("plain", [False, True], ids=["base-engine", "merge-fallback"])
+def test_import_clock_equal_to_the_run_time_value_is_written(plain):
+    # #30 residual: an import without text setting exactly the current run-time clock is deliberate: written
+    imported = yaml.safe_dump({"simulation": {"running": False, "time_scale": 5}, "devices": [{"name": "z"}]})
+    if plain:
+        eng = _PlainEngine(Engine(parse_text(NO_SIM, Config), config_text=NO_SIM))
+    else:
+        eng = Engine(parse_text(NO_SIM, Config), config_text=NO_SIM)
+    c = TestClient(make_base_app(eng, manage_engine=False, import_hooks={
+        ".yaml": lambda e, files: (parse_text(imported, Config), [])}))
+    assert c.post("/api/simulation", json={"running": False, "time_scale": 5}).status_code == 200
+    assert c.post("/api/config/import", files={"file": ("n.yaml", b"x")}).status_code == 200
+    assert _sim_block(eng.config_text) == {"running": False, "time_scale": 5}
+    if not plain:
+        assert _keys(eng) == set()
+        assert c.post("/api/devices", json={"name": "y"}).status_code == 200  # a later edit keeps them
+        assert _sim_block(eng.config_text) == {"running": False, "time_scale": 5}
