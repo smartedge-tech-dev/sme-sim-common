@@ -42,18 +42,80 @@ def _clamp(v, lo, hi):
     return max(lo, min(hi, v))
 
 
+class ExpressionError(ValueError):
+    pass
+
+
+# Evaluation limits. An expression has no loops, so its work is bounded by its size (MAX_EXPR_LEN) as long as
+# no single operation can explode: integer results are capped at MAX_INT_BITS, sequence (str / list / tuple)
+# results at MAX_SEQ_LEN items, and the operations that could build huge values (``**``, ``*``, ``+``, ``%``,
+# ``sum``, ``round``) are routed through the guards below. A guard fails fast with ExpressionError.
+MAX_EXPR_LEN = 4096
+MAX_INT_BITS = 10_000
+MAX_SEQ_LEN = 10_000
+_SEQ = (str, bytes, list, tuple)
+
+
+def _limit(v):
+    if isinstance(v, int) and v.bit_length() > MAX_INT_BITS:
+        raise ExpressionError(f"integer result too large (more than {MAX_INT_BITS} bits)")
+    if isinstance(v, _SEQ) and len(v) > MAX_SEQ_LEN:
+        raise ExpressionError(f"result too long ({len(v)} items, limit {MAX_SEQ_LEN})")
+    return v
+
+
+def _g_pow(a, b):
+    if isinstance(a, int) and isinstance(b, int) and b > 0 and abs(a) > 1 \
+            and (abs(a).bit_length() - 1) * b > MAX_INT_BITS:
+        raise ExpressionError(f"integer result too large: {a}**{b} (limit {MAX_INT_BITS} bits)")
+    return _limit(a ** b)
+
+
+def _g_mul(a, b):
+    for seq, n in ((a, b), (b, a)):
+        if isinstance(seq, _SEQ) and isinstance(n, int) and len(seq) * max(n, 0) > MAX_SEQ_LEN:
+            raise ExpressionError(f"repetition too long: {len(seq)} items * {n} (limit {MAX_SEQ_LEN})")
+    if isinstance(a, int) and isinstance(b, int) and a.bit_length() + b.bit_length() > MAX_INT_BITS + 1:
+        raise ExpressionError(f"integer result too large (more than {MAX_INT_BITS} bits)")
+    return _limit(a * b)
+
+
+def _g_add(a, b):
+    return _limit(a + b)
+
+
+def _g_mod(a, b):
+    if isinstance(a, (str, bytes)):
+        raise ExpressionError("string formatting with % is not allowed")
+    return a % b
+
+
+def _sum(items, start=0):
+    if not isinstance(start, (int, float)):
+        raise ExpressionError("sum() only adds numbers")
+    return _limit(sum(items, start))
+
+
+def _round(x, ndigits=None):
+    if ndigits is None:
+        return _limit(round(x))
+    if isinstance(ndigits, int) and abs(ndigits) > 400:  # round(int, -n) computes 10**n
+        raise ExpressionError(f"round(): ndigits {ndigits} out of range (-400..400)")
+    return round(x, ndigits)
+
+
+_GUARDS = {"__g_pow": _g_pow, "__g_mul": _g_mul, "__g_add": _g_add, "__g_mod": _g_mod}
+_GUARDED_OPS = {ast.Pow: "__g_pow", ast.Mult: "__g_mul", ast.Add: "__g_add", ast.Mod: "__g_mod"}
+
+
 FUNCTIONS: Dict[str, Any] = {
     "sin": math.sin, "cos": math.cos, "tan": math.tan, "exp": math.exp, "log": math.log,
-    "sqrt": math.sqrt, "pi": math.pi, "abs": abs, "min": min, "max": max, "round": round,
-    "int": int, "float": float, "bool": bool, "sum": sum, "clamp": _clamp,
+    "sqrt": math.sqrt, "pi": math.pi, "abs": abs, "min": min, "max": max, "round": _round,
+    "int": int, "float": float, "bool": bool, "sum": _sum, "clamp": _clamp,
     "random": _random.random, "uniform": _random.uniform,
     "noise": lambda a=1.0: _random.uniform(-a, a),
     "gauss": lambda sigma=1.0: _random.gauss(0, sigma),
 }
-
-
-class ExpressionError(ValueError):
-    pass
 
 
 ENGINE_NAMES: Tuple[str, ...] = ("t", "dt", "hour", "pv")
@@ -84,12 +146,40 @@ _CALLABLE_NAMES = frozenset({n for n, f in FUNCTIONS.items() if callable(f)} | {
 _VALUE_NAMES = frozenset({n for n, f in FUNCTIONS.items() if not callable(f)} | {"t", "dt", "hour"})
 
 
+def _guard_tree(tree: ast.Expression) -> None:
+    """Replace every ``**`` / ``*`` / ``+`` / ``%`` by a call to its guard (in place, without recursion)."""
+    calls: Dict[int, ast.Call] = {}
+    nodes = list(ast.walk(tree))
+    for n in nodes:
+        if isinstance(n, ast.BinOp) and type(n.op) in _GUARDED_OPS:
+            calls[id(n)] = ast.Call(func=ast.Name(id=_GUARDED_OPS[type(n.op)], ctx=ast.Load()),
+                                    args=[n.left, n.right], keywords=[])
+    for n in nodes + list(calls.values()):
+        for field, value in ast.iter_fields(n):
+            if isinstance(value, ast.AST) and id(value) in calls:
+                setattr(n, field, calls[id(value)])
+            elif isinstance(value, list):
+                value[:] = [calls.get(id(v), v) if isinstance(v, ast.AST) else v for v in value]
+    ast.fix_missing_locations(tree)
+
+
 def compile_expr(src: str) -> Callable[[Dict[str, Any]], Any]:
-    """Compile a restricted expression; returns fn(names) -> value."""
+    """Compile a restricted expression; returns fn(names) -> value.
+
+    Evaluation is bounded (``MAX_EXPR_LEN`` / ``MAX_INT_BITS`` / ``MAX_SEQ_LEN``): an operation that would build
+    a huge number or sequence raises :class:`ExpressionError` instead of hanging the process. Constant parts
+    (``9**9**9``, ``[0]*10**9``) are rejected here already, parts that depend on run-time values (``t**t**t``)
+    when ``fn`` is called (the behavior's step then fails like any other behavior error).
+    """
+    src = str(src)
+    if len(src) > MAX_EXPR_LEN:
+        raise ExpressionError(f"expression too long ({len(src)} characters, limit {MAX_EXPR_LEN})")
     try:
-        tree = ast.parse(str(src), mode="eval")
+        tree = ast.parse(src, mode="eval")
     except SyntaxError as e:
         raise ExpressionError(f"syntax error in {src!r}: {e.msg}") from None
+    except (RecursionError, MemoryError):
+        raise ExpressionError(f"expression too deeply nested: {src!r}") from None
     for node in ast.walk(tree):
         if not isinstance(node, _ALLOWED_NODES):
             raise ExpressionError(f"not allowed in expression {src!r}: {type(node).__name__}")
@@ -109,11 +199,35 @@ def compile_expr(src: str) -> Callable[[Dict[str, Any]], Any]:
         elif node.id in _CALLABLE_NAMES:
             hint = "pv(device, point)" if node.id == "pv" else f"{node.id}(...)"
             raise ExpressionError(f"{node.id!r} is a function; call it as {hint} in {src!r}")
-    code = compile(tree, "<expr>", "eval")
-    env = {"__builtins__": {}, **FUNCTIONS}
+    _guard_tree(tree)
+    env = {"__builtins__": {}, **FUNCTIONS, **_GUARDS}
+    try:
+        code = compile(tree, "<expr>", "eval")
+    except (RecursionError, MemoryError):
+        raise ExpressionError(f"expression too deeply nested: {src!r}") from None
+    # Constant parts: evaluate every maximal call / guarded operation without point or engine names now (bounded
+    # by the guards),
+    # so ``9**9**9`` is rejected when the behavior is set, not on the first tick. Other errors (``1/0``) are
+    # left to run time, as before.
+    stack: List[ast.AST] = [tree.body]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Call) and all(not isinstance(n, ast.Name) or n.id in _GUARDS or n.id in FUNCTIONS
+                                              for n in ast.walk(node)):
+            try:
+                eval(compile(ast.Expression(body=node), "<expr>", "eval"), env, {})  # noqa: S307
+            except ExpressionError as e:
+                raise ExpressionError(f"{e} in {src!r}") from None
+            except Exception:  # noqa: BLE001 - left to run time
+                pass
+            continue
+        stack.extend(ast.iter_child_nodes(node))
 
     def run(names: Dict[str, Any]) -> Any:
-        return eval(code, env, names)  # noqa: S307 - AST-whitelisted
+        try:
+            return eval(code, env, names)  # noqa: S307 - AST-whitelisted, guarded
+        except ExpressionError as e:
+            raise ExpressionError(f"{e} in {src!r}") from None
 
     return run
 
