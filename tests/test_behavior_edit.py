@@ -267,3 +267,21 @@ def test_make_behavior_unknown_params_follow_product_schema():
     assert make_behavior({"type": "sine", "period": 10, "min": 0, "max": 1, "note": "x"}, schema=schema) is not None
     with pytest.raises(ValueError, match="unknown parameter 'note'"):
         make_behavior({"type": "sine", "period": 10, "min": 0, "max": 1, "note": "x"})
+
+def test_targets_hook_errors_are_404_or_400_not_500():
+    # #45: KeyError from behavior_targets_hook (device gone meanwhile) is 404, any other error 400, GET and PUT
+    errors = {"exc": KeyError("device 'a' is gone")}
+
+    def targets(engine, key):
+        raise errors["exc"]
+    eng, c = _client(behavior_targets_hook=targets, behavior_apply_hook=lambda e, k, p, s: None)
+    put = {"behavior": None}
+    r = c.get("/api/devices/a/behavior-targets")
+    assert r.status_code == 404 and "gone" in r.json()["detail"]
+    assert c.put("/api/devices/a/points/v/behavior", json=put).status_code == 404
+    errors["exc"] = RuntimeError("targets backend failed")
+    r = c.get("/api/devices/a/behavior-targets")
+    assert r.status_code == 400 and "targets backend failed" in r.json()["detail"]
+    assert c.put("/api/devices/a/points/v/behavior", json=put).status_code == 400
+    _, c2 = _client(behavior_targets_hook=lambda e, k: [{"no_point": 1}])  # malformed item
+    assert c2.get("/api/devices/a/behavior-targets").status_code == 400

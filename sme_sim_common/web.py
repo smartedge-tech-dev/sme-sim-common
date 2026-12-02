@@ -288,7 +288,9 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
       ones), ``"editable": false`` lists a point that exists but cannot take a behavior (PUT is 409 with
       ``reason`` as ``detail``; it is left out of ``points``). When any item is a dict the GET answer also has
       ``"targets": [{"point", "editable", "behavior_kinds"?, "reason"?}, ...]`` for every listed point (the shell
-      behavior editor reads it); plain string lists answer as before. A ``product_routers`` route with the same method and path as one of these
+      behavior editor reads it); plain string lists answer as before. Like the apply hook, a targets hook raising
+      ``KeyError`` (the device is gone, e.g. deleted meanwhile) answers 404 and any other error 400, on both the
+      GET and the PUT (#45). A ``product_routers`` route with the same method and path as one of these
       (sme-bacnet-sim 0.6.0 has its own ``GET /api/behaviors``) wins: common's is then not registered.
 
     ``features`` maps a feature name to ``False`` to switch it off (default: on when its dependency is given).
@@ -1011,8 +1013,16 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
         # (targets, detailed): detailed is true when the hook used the dict form for any item.
         if behavior_targets_hook is None:
             return None
-        items = list(await _call(behavior_targets_hook, engine, key) or ())
-        return [behavior_target(x) for x in items], any(isinstance(x, dict) for x in items)
+        # #45: the hook's errors map like behavior_apply_hook's (KeyError 404, others 400), never a 500
+        try:
+            items = list(await _call(behavior_targets_hook, engine, key) or ())
+            return [behavior_target(x) for x in items], any(isinstance(x, dict) for x in items)
+        except HTTPException:
+            raise
+        except KeyError as e:
+            raise bad(404, str(e.args[0]) if e.args else f"unknown device {key!r}") from None
+        except Exception as e:  # noqa: BLE001 - a broken hook / item is the request's 400, not a server crash
+            raise bad(400, e) from None
 
     if behavior_targets_hook is not None and not product_has("GET", "/api/devices/{device}/behavior-targets"):
         async def behavior_targets_get(request: Request):

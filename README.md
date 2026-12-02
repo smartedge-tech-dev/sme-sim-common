@@ -181,7 +181,8 @@ subclass, or a hook passed to `make_base_app`. Implement one only when the case 
   (e.g. masked secrets). It only adds to `dirty`: common decides comment / formatting-only edits itself
   (`dirty = text_edited_dirty() or is_dirty()`), so an override never needs to check `_text_edited` (#43).
 - `make_base_app(behavior_targets_hook=...)`: which points of a device take a behavior, and which types (see
-  Extension points).
+  Extension points). Raise `KeyError` when the device is unknown to the product (404); any other error is 400,
+  never 500 (#45).
 - `make_base_app(config_errors={"locate", "hints", "extra"})`: model-level errors without a `loc`, product
   hints, and further checks of config data (see Config text errors).
 - `make_base_app(device_capture_hook=..., device_restore_hook=...)`: run-time state of a device (simulated
