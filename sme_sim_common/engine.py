@@ -24,7 +24,7 @@ from typing import Any, Deque, Dict, List, Optional, Protocol, Union, runtime_ch
 
 import yaml
 
-from .config import atomic_write_text, dump_yaml
+from .config import dump_yaml, write_config_text
 from .yaml_merge import config_data, merge_yaml_text
 
 __all__ = ["EngineProtocol", "BaseEngine"]
@@ -111,6 +111,11 @@ class BaseEngine(abc.ABC):
     #: Placeholder of masked secrets (e.g. ``"********"``): a config value equal to it is treated as unchanged and
     #: never written into ``config_text``.
     yaml_mask: Optional[str] = None
+    #: Optional product view of config data used to decide what changed (``normalize`` of
+    #: :func:`~sme_sim_common.yaml_merge.merge_yaml_text`): define a method ``def yaml_normalize(self, data)`` (or a
+    #: ``staticmethod``) returning e.g. ``Config.model_validate(data).model_dump(mode="json", exclude_defaults=True)``,
+    #: so coerced values (``60`` vs ``"60"``) and spelled-out defaults do not rewrite the text.
+    yaml_normalize: Any = None
 
     def __init__(self, config: Any, *, config_text: Optional[str] = None,
                  config_path: Optional[Union[str, Path]] = None, base_dir: Optional[Union[str, Path]] = None):
@@ -175,7 +180,8 @@ class BaseEngine(abc.ABC):
             data = config_data(config)
         if base is None:
             base = self.__dict__.get("config_text") or ""
-        return merge_yaml_text(base, data, self.yaml_identity_keys, mask=self.yaml_mask)
+        return merge_yaml_text(base, data, self.yaml_identity_keys, mask=self.yaml_mask,
+                               normalize=self.yaml_normalize)
 
     def _install(self, state: Any) -> None:
         self.state = state
@@ -270,7 +276,7 @@ class BaseEngine(abc.ABC):
         target = Path(path) if path is not None else self.config_path
         if target is None:
             raise ValueError("no config file; give a path to save to")
-        atomic_write_text(target, self.config_text)
+        write_config_text(target, self.config_text)
         self.config_path = target
         self.log_event("config", f"configuration saved to {target}")
         self.mark_saved()

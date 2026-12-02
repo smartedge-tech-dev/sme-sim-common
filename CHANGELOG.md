@@ -6,6 +6,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-02
+
+### Added
+- `merge_yaml_text(..., normalize=callable)` and the `BaseEngine.yaml_normalize` hook (a method, or a
+  `staticmethod`, taking the config data): what counts as changed is decided on `normalize(old)` vs
+  `normalize(new)`, e.g. `Config.model_validate(d).model_dump(mode="json", exclude_defaults=True)`. A path whose
+  normalized value is unchanged keeps the text as written even when the raw data differs, so a validator coercing
+  `HeartbeatInterval: 60` to `"60"` no longer rewrites the line as `'60'`, and a config rebuilt with a full
+  `model_dump()` (every field set) no longer adds its defaults to the file. Paths that really changed take the raw
+  value of the new data. The web layer passes `engine.yaml_normalize` for engines without `render_config_text`.
+  A failing `normalize` is ignored (raw comparison, as in 1.5.0). Requested by sme-ocpp-sim.
+- `write_config_text(path, text)` (`sme_sim_common.config`): atomic write that keeps the CRLF line ends and the
+  UTF-8 BOM of the file it replaces.
+
+### Fixed
+- Saving a CRLF config file (`BaseEngine.save_config`, `POST /api/config/save`) no longer turns it into LF, which
+  showed the whole file as changed in git and broke the byte-for-byte promise of 1.5.0 (#21): config texts are LF
+  in memory (universal newlines), the save now writes them with the file's line ends and BOM. Reported by
+  sme-modbus-sim.
+
 ## [1.5.0] - 2026-12-02
 
 ### Added

@@ -296,7 +296,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
     from starlette.websockets import WebSocket, WebSocketDisconnect
 
     from . import __version__ as common_version
-    from .config import atomic_write_text, parse_text
+    from .config import atomic_write_text, parse_text, write_config_text
     from .config_errors import config_put_error
     from .undo import UndoConflict, UndoStore
     from .xlsx import RowError, RowMessage, XlsxUnavailable, error_details, pydantic_errors
@@ -379,7 +379,8 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
         if callable(render):
             return render(cfg)
         return merge_yaml_text(engine.config_text, config_data(cfg), getattr(engine, "yaml_identity_keys", None),
-                               mask=getattr(engine, "yaml_mask", None))
+                               mask=getattr(engine, "yaml_mask", None),
+                               normalize=getattr(engine, "yaml_normalize", None))
 
     async def apply(cfg, text: Optional[str] = None) -> None:
         try:
@@ -439,7 +440,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
         if not save_path:
             raise bad(400, "no config file (started without -c); nothing to save to")
         try:
-            atomic_write_text(save_path, engine.config_text)
+            write_config_text(save_path, engine.config_text)
         except OSError as e:
             raise bad(400, f"cannot write {save_path}: {e.strerror or e}") from None
         engine.log_event("config", f"configuration saved to {save_path}")

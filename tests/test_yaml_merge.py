@@ -308,3 +308,98 @@ def test_device_edits_keep_comments(tmp_path):
         assert c.put("/api/config", content=put).status_code == 200
         assert c.post("/api/config/save").status_code == 200
         assert (tmp_path / "site.yaml").read_text(encoding="utf-8") == put  # whole-text edit saved as sent
+
+
+# ---------------------------------------------------------------- normalize (1.5.1)
+
+
+from pydantic import BeforeValidator  # noqa: E402
+from typing import Annotated, Dict  # noqa: E402
+
+Str = Annotated[str, BeforeValidator(lambda v: str(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else v)]
+
+
+class OCharger(StrictModel):
+    id: str
+    heartbeat: int = 60
+    config_keys: Dict[str, Str] = {}
+    note: Optional[str] = None
+
+
+class OCfg(StrictModel):
+    chargers: List[OCharger] = []
+    level: str = "info"
+
+
+OCPP = """# chargers
+chargers:
+  - id: cp1   # main
+    config_keys: {HeartbeatInterval: 60, Mode: fast}
+  - id: cp2
+    note: second
+"""
+
+
+def _norm(d):
+    return OCfg.model_validate(d).model_dump(mode="json", exclude_defaults=True)
+
+
+def test_normalize_keeps_coerced_values_as_written():
+    cfg = OCfg.model_validate(yaml.safe_load(OCPP))  # HeartbeatInterval: 60 -> "60"
+    cfg.chargers[1].note = "changed"
+    out = merge_yaml_text(OCPP, config_data(cfg), normalize=_norm)
+    assert changed(OCPP, out) == ["-    note: second", "+    note: changed"]
+    assert _norm(yaml.safe_load(out)) == _norm(config_data(cfg))
+
+
+def test_normalize_does_not_add_defaults_of_a_full_rebuild():
+    cfg = OCfg.model_validate(OCfg.model_validate(yaml.safe_load(OCPP)).model_dump())  # every field set
+    assert "heartbeat" in config_data(cfg)["chargers"][0] and "level" in config_data(cfg)
+    assert merge_yaml_text(OCPP, config_data(cfg), normalize=_norm) == OCPP
+    cfg.chargers[0].heartbeat = 30  # a real change still lands, and only it
+    out = merge_yaml_text(OCPP, config_data(cfg), normalize=_norm)
+    assert changed(OCPP, out) == ["+    heartbeat: 30"]
+
+
+def test_normalize_back_to_default_and_failures():
+    base = "chargers:\n  - id: cp1\n    heartbeat: 30\n"
+    assert merge_yaml_text(base, {"chargers": [{"id": "cp1"}]}, normalize=_norm) == "chargers:\n  - id: cp1\n"
+    boom = lambda d: 1 / 0  # noqa: E731 - a failing normalize is ignored
+    assert merge_yaml_text(base, {"chargers": [{"id": "cp1", "heartbeat": 5}]}, normalize=boom).endswith("heartbeat: 5\n")
+
+
+def test_engine_yaml_normalize_hook():
+    class Norm(Engine):
+        def yaml_normalize(self, data):
+            return Config.model_validate(data).model_dump(mode="json", exclude_defaults=True)
+
+    e = Norm(parse_text(YAML, Config), config_text=YAML)
+    asyncio.run(e.reload(Config.model_validate(e.config.model_dump())))  # full rebuild: nothing to write
+    assert e.config_text == YAML
+
+
+# ---------------------------------------------------------------- CRLF / BOM files on save (1.5.1)
+
+
+def test_save_keeps_crlf_and_bom_of_the_file(tmp_path):
+    from sme_sim_common.config import load_file, write_config_text
+
+    f = tmp_path / "site.yaml"
+    f.write_bytes(b"\xef\xbb\xbf" + YAML.replace("\n", "\r\n").encode())
+    text = f.read_text(encoding="utf-8-sig")  # universal newlines: LF in memory, like the products
+    e = Engine(load_file(f, Config), config_text=text, config_path=f)
+    e.config.devices[0].points[0].value = 2.0
+    e.config_changed()
+    e.save_config()
+    raw = f.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf") and raw.count(b"\r\n") == raw.count(b"\n")
+    assert changed(YAML, raw[3:].decode().replace("\r\n", "\n")) == ["-        value: 1.5", "+        value: 2.0"]
+    with TestClient(make_base_app(e, manage_engine=False)) as c:  # the web Save route too
+        e.config.devices[0].unit = 7
+        e.config_changed()
+        assert c.post("/api/config/save").status_code == 200
+    raw = f.read_bytes()
+    assert b"    unit: 7\r\n" in raw and raw.count(b"\r\n") == raw.count(b"\n")
+    new = tmp_path / "new.yaml"
+    write_config_text(new, "a: 1\n")
+    assert new.read_bytes() == b"a: 1\n"
