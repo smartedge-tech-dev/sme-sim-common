@@ -49,7 +49,10 @@ USER_CONFIG_NAME = "config.yaml"
 
 def user_data_dir(app_name: str) -> Path:
     """Per-user data directory of a product: ``~/.<app_name>`` (not created here)."""
-    return Path.home() / f".{app_name}"
+    try:
+        return Path.home() / f".{app_name}"
+    except RuntimeError as e:  # Path.home() raises RuntimeError when no home directory can be determined
+        raise OSError(f"cannot determine the home directory: {e}") from e
 
 
 def default_config_path(app_name: str, bundled: Union[str, Path, None]) -> Path:
@@ -59,7 +62,8 @@ def default_config_path(app_name: str, bundled: Union[str, Path, None]) -> Path:
     copied there, so Save never writes back to the bundled file (source tree, pip package or the temporary
     extraction directory of a PyInstaller executable). An existing file is never overwritten. When ``bundled``
     is ``None`` or missing, nothing is copied and the path is returned as is (it may not exist). No migration
-    from older locations is done. ``OSError`` from creating the directory or copying is not caught.
+    from older locations is done. ``OSError`` from creating the directory or copying is not caught; ``OSError`` is also raised when the home
+    directory cannot be determined (#47).
     """
     user = user_data_dir(app_name) / USER_CONFIG_NAME
     if not user.exists() and bundled is not None and Path(bundled).is_file():

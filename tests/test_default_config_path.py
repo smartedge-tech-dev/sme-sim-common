@@ -55,3 +55,17 @@ def test_missing_bundled_returns_path_without_copy(home, tmp_path, missing):
     assert path == home / ".sme-foo-sim" / "config.yaml"
     assert not path.exists()
     assert not path.parent.exists()
+
+
+def test_no_home_directory_raises_oserror(monkeypatch):  # #47
+    import pytest
+    from pathlib import Path
+
+    from sme_sim_common.config import default_config_path
+
+    def boom():
+        raise RuntimeError("Could not determine home directory")
+
+    monkeypatch.setattr(Path, "home", staticmethod(boom))
+    with pytest.raises(OSError, match="home directory"):
+        default_config_path("x-sim", None)
