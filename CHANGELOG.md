@@ -19,6 +19,12 @@ Products now pin the exact common version (`==X.Y.Z`; release candidates first, 
 - Behavior PUT rejects unknown parameters, non-finite numbers, `sine.period <= 0` and `min > max` with 400 (#37).
 - A `.json` config text that has no JSON form (non-string keys, NaN, infinity) is refused with 400 / `ValueError`
   instead of being written as YAML (#29).
+- `make_behavior` (config load) rejects unknown behavior parameters, with a did-you-mean hint: a config file
+  with stray behavior keys no longer loads (#48).
+- `default_config_path` / `user_data_dir` raise `OSError` (was `RuntimeError`) when the home directory cannot be
+  determined, as documented (#47).
+- `BaseEngine.is_dirty()` no longer includes the text-edited state; `dirty` is `text_edited_dirty() or
+  is_dirty()` (#43).
 
 ### Added
 - Product interfaces: what common cannot decide for every product is an overridable method common calls, listed
@@ -29,6 +35,11 @@ Products now pin the exact common version (`==X.Y.Z`; release candidates first, 
 - `merge_yaml_text(..., donor=text)` and `BaseEngine.render_config_text(..., donor=text)`: a list item that is
   inserted and equals an item of a block list of the older `donor` text is copied from there as written, with its
   comment lines, instead of being dumped.
+- Config edit lock (#42): `engine.config_lock` / `app.state.config_lock` (`ConfigEditLock`, task-reentrant;
+  `engine_config_lock(engine)` for engines that are not a `BaseEngine`). Common holds it on every route that reads,
+  changes and reloads the config.
+- `BaseEngine.text_edited_dirty()` (#43), `UndoStore.peek()` (#44), `make_behavior(..., schema=)` /
+  `check_behavior_values(spec, schema)`: unknown parameters are checked against the product's behavior schema (#48).
 
 ### Changed
 - Release workflow: after the PyPI upload it waits (up to 10 min) until `pip` sees the new version before it
@@ -72,6 +83,17 @@ Products now pin the exact common version (`==X.Y.Z`; release candidates first, 
 - `read_sheet` skips the help row only when every cell except the first equals that column's help text (dynamic
   columns included); the first cell no longer matters, so a cleared / rewritten first cell no longer imports the
   help row as data (#41).
+- `merge_yaml_text` keeps YAML anchors and aliases: a changed shared anchor is edited in place (or only the alias
+  that diverges is written out), merge keys (`<<: *base`) are kept, and alias list items (`- *name`) move, go and
+  stay with their comments, instead of the whole document or list being rewritten (#40).
+- Concurrent config edits (device create / duplicate / delete / config PUT, `PUT /api/config`, save, import,
+  `/api/simulation`, undo, behavior PUT) no longer overwrite each other (#42).
+- A comment-only `PUT /api/config` is dirty again in products that override `is_dirty()` (#43).
+- `POST /api/undo/{token}` uses up the token only on success or conflict (409); other failures keep it for a
+  retry (#44).
+- An error of `behavior_targets_hook` is 404 (`KeyError`) or 400 (others) instead of 500 (#45).
+- `TokenAuthMiddleware` accepts non-ASCII Bearer tokens (raw header bytes compared, like cookie / query) (#46).
+- Unknown behavior / template parameter errors carry a did-you-mean hint (#48).
 
 ### Product integration
 - Pin `sme-sim-common==2.0.0rc1` for acceptance, then `==2.0.0`.
@@ -80,8 +102,15 @@ Products now pin the exact common version (`==X.Y.Z`; release candidates first, 
   it or do the same check.
 - Run-time clock (#30): if the product changes `simulation.running` / `time_scale` itself, or its import hooks
   rebuild the simulation block, override `BaseEngine.clock_keys_to_write` (return only your own keys).
-- Comment-only edits (#31): `PUT /api/config` calls `BaseEngine.mark_text_edited()`; see the #43 entry for
-  products that override `is_dirty`.
+- Comment-only edits (#31, #43): `PUT /api/config` calls `BaseEngine.mark_text_edited()`; common decides the
+  text-edited part of `dirty`. An `is_dirty` override only adds product reasons (e.g. masked secrets) and need not
+  check `_text_edited`.
+- Config edit lock (#42): wrap every own route that reads, changes and reloads the config (including product
+  replacements of common routes) in `async with engine.config_lock:`. sme-ocpp-sim: `behavior_apply` uses it
+  instead of `_behavior_lock`.
+- `behavior_targets_hook` (#45): raise `KeyError` for a device unknown to the product (404).
+- Behavior schema (#48): a product that extends `BEHAVIOR_SCHEMA` passes the same list to `make_behavior(...,
+  schema=)` as to `create_app(behavior_schema=)`.
 - Excel import errors (#39): implement `BaseEngine.locate_import_error` (or pass `import_locate=`) to get row /
   column of apply errors.
 - Strict inputs (#37, #38, #39): tests that relied on lenient `running` / `time_scale`, unknown behavior
