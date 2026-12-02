@@ -440,3 +440,72 @@ def test_nested_type_changes_written_back():  # sme-sim-common#32
     assert out == "x:\n  y: 1.0  # c1\n  z: [1, true]\nl:\n  - v: false  # c2\n"
     # unchanged including types: the text is returned as is
     assert merge_yaml_text(base, yaml.safe_load(base)) == base
+
+
+def test_scalar_list_item_removed_keeps_comments():  # sme-sim-common#33 case 1
+    base = "ports:\n  - 1  # one\n  # about two\n  - 2  # two\n  - 3  # three\nstates: [a, b]\n"
+    assert merge_yaml_text(base, {"ports": [1, 3], "states": ["a", "b"]}) == \
+        "ports:\n  - 1  # one\n  - 3  # three\nstates: [a, b]\n"
+    # removal + insertion elsewhere: the untouched items keep their comments
+    out = merge_yaml_text(base, {"ports": [0, 1, 3], "states": ["a", "b"]})
+    assert out == "ports:\n  - 0\n  - 1  # one\n  - 3  # three\nstates: [a, b]\n"
+    # type-aware: 1.0 is not the item 1
+    out = merge_yaml_text(base, {"ports": [1.0, 3], "states": ["a", "b"]})
+    assert _typed_eq(yaml.safe_load(out)["ports"], [1.0, 3]) and "- 3  # three" in out
+
+
+def test_reordered_scalar_list_moves_comments():  # sme-sim-common#33
+    base = "ports:\n  - 1  # one\n  - 2  # two\n  - 3  # three\n"
+    assert merge_yaml_text(base, {"ports": [3, 1, 2]}) == "ports:\n  - 3  # three\n  - 1  # one\n  - 2  # two\n"
+
+
+REORDER = """items:
+  # i1 c
+  - name: x  # x c
+    v: 1
+    # x trailer
+  # lead y
+  - name: y  # y c
+    v: 2
+  - name: z
+    v: 3
+flow:  # flow c
+  - 1
+"""
+
+
+def test_reordered_identity_list_moves_item_text():  # sme-sim-common#33 case 2
+    x, y, z = {"name": "x", "v": 1}, {"name": "y", "v": 2}, {"name": "z", "v": 3}
+    out = merge_yaml_text(REORDER, {"items": [y, z, x], "flow": [1]})
+    assert out == """items:
+  # lead y
+  - name: y  # y c
+    v: 2
+  - name: z
+    v: 3
+  # i1 c
+  - name: x  # x c
+    v: 1
+    # x trailer
+flow:  # flow c
+  - 1
+"""
+    # moved and edited at the same time (a nested change inside the moved item)
+    out = merge_yaml_text(REORDER, {"items": [z, {"name": "x", "v": 1.5}, y], "flow": [1]})
+    assert _typed_eq(yaml.safe_load(out), {"items": [z, {"name": "x", "v": 1.5}, y], "flow": [1]})
+    for c in ("# i1 c", "# x c", "# x trailer", "# lead y", "# y c", "# flow c"):
+        assert c in out
+    assert "  - name: x  # x c\n    v: 1.5\n" in out
+
+
+def test_renamed_identity_key_keeps_item_text():  # sme-sim-common#33 case 3
+    base = "objects:\n  # analog value 1\n  - name: AV1  # main\n    unit: 1\n  - name: AV2\n    unit: 2\n"
+    out = merge_yaml_text(base, {"objects": [{"name": "AV1x", "unit": 1}, {"name": "AV2", "unit": 2}]})
+    assert out == "objects:\n  # analog value 1\n  - name: AV1x  # main\n    unit: 1\n  - name: AV2\n    unit: 2\n"
+    # registered key, rename + other edit in the same item
+    out = merge_yaml_text(base, {"objects": [{"name": "AV1x", "unit": 7}, {"name": "AV2", "unit": 2}]},
+                          {"objects": "name"})
+    assert out == "objects:\n  # analog value 1\n  - name: AV1x  # main\n    unit: 7\n  - name: AV2\n    unit: 2\n"
+    # one item gone, a new one somewhere else: not a rename
+    out = merge_yaml_text(base, {"objects": [{"name": "AV2", "unit": 2}, {"name": "AV3", "unit": 3}]})
+    assert "AV1" not in out and "# analog value 1" not in out and out.startswith("objects:\n  - name: AV2\n")

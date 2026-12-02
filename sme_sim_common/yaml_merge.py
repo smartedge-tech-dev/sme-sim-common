@@ -11,7 +11,10 @@ everything else stay byte for byte.
   list item is cut together with the comment lines right above it, a new key / item is inserted after its predecessor,
   and a node whose shape changed (scalar <-> collection, block scalar, ...) is rewritten as a whole entry.
 * List items are aligned by identity: a key (or a tuple of keys) registered for the list's path, else ``name`` or
-  ``id`` when every item has a unique one, else by index when the lengths match, else the list is replaced.
+  ``id`` when every item has a unique one, else by value (a reordering, or the longest common subsequence when the
+  lengths differ), else by index. An item that disappeared and one that appeared at the same place (between the
+  same matched neighbours) are taken as one edited item, e.g. a renamed identity key. A reordered block list moves
+  the items' text with their comment lines (sme-sim-common#33).
 * New content is dumped with PyYAML using the file's indentation (mapping indent, indented / indentless lists).
 * Values are compared type-aware (:func:`_eq`): ``1``, ``1.0`` and ``True`` are different values, so a change of
   type alone is written back (sme-sim-common#32).
@@ -290,16 +293,129 @@ def _index(items: list, ks: Tuple[str, ...], strict: bool) -> Optional[dict]:
     return out
 
 
-def _align(path: str, old: list, new: list, keys: Mapping[str, Tuple[str, ...]]) -> List[Optional[int]]:
-    """For every item of ``new`` the index of the same item in ``old`` (``None`` = new item)."""
+def _align(path: str, old: list, new: list, keys: Mapping[str, Tuple[str, ...]],
+           loose: bool = False) -> List[Optional[int]]:
+    """For every item of ``new`` the index of the same item in ``old`` (``None`` = new item).
+
+    Items are matched by identity key (registered or auto), else by index when the lengths match, else not at all.
+    ``loose`` (text merge only, sme-sim-common#33) matches more, so that the text of an item and its comments are
+    kept: without identity keys, a pure permutation is matched by value, any other change by the longest common
+    subsequence of values (type-aware); then :func:`_pair_gaps` pairs the items left over.
+    """
     spec = keys.get(path)
     for ks, strict in ([(spec, False)] if spec else [((k,), True) for k in AUTO_IDENTITY_KEYS]):
         oi, ni = _index(old, ks, strict), _index(new, ks, strict)
         if oi is not None and ni is not None and (old or new):
-            return [oi.get(ident) for ident in ni]
+            pairs = [oi.get(ident) for ident in ni]
+            return _pair_gaps(pairs, old, new) if loose else pairs
+    if not loose:
+        return list(range(len(new))) if len(old) == len(new) else [None] * len(new)
+    ok, nk = [_ckey(v) for v in old], [_ckey(v) for v in new]
     if len(old) == len(new):
-        return list(range(len(new)))
-    return [None] * len(new)
+        if ok != nk and sorted(map(repr, ok)) == sorted(map(repr, nk)):  # same values, other order: follow values
+            free: Dict[str, List[int]] = {}
+            for i, k in enumerate(ok):
+                free.setdefault(repr(k), []).append(i)
+            return [free[repr(k)].pop(0) for k in nk]
+    # equal values stay matched (off the common subsequence they are moves); the rest is paired by place (an
+    # in-place edit pairs by index, as without ``loose``)
+    pairs = _lcs(ok, nk)
+    free = {}
+    for i in sorted(set(range(len(old))) - set(pairs)):  # type: ignore[arg-type]
+        free.setdefault(repr(ok[i]), []).append(i)
+    for j, i in enumerate(pairs):
+        if i is None and free.get(repr(nk[j])):
+            pairs[j] = free[repr(nk[j])].pop(0)
+    return _pair_gaps(pairs, old, new)
+
+
+def _ckey(v: Any) -> Any:
+    """Hashable, type-aware key of a value: equal keys <=> :func:`_eq` values (NaN aside)."""
+    if isinstance(v, dict):
+        return ("map", tuple(sorted(((_ckey(k), _ckey(x)) for k, x in v.items()), key=repr)))
+    if isinstance(v, (list, tuple)):
+        return ("seq", tuple(_ckey(x) for x in v))
+    try:
+        hash(v)
+    except TypeError:
+        return (type(v).__name__, repr(v))
+    return (type(v).__name__, v)
+
+
+def _lcs(a: list, b: list) -> List[Optional[int]]:
+    """For every item of ``b`` its index in ``a`` along a longest common subsequence (``None`` = not in it)."""
+    out: List[Optional[int]] = [None] * len(b)
+    lo = 0
+    while lo < len(a) and lo < len(b) and a[lo] == b[lo]:
+        out[lo] = lo
+        lo += 1
+    ha, hb = len(a), len(b)
+    while ha > lo and hb > lo and a[ha - 1] == b[hb - 1]:
+        ha, hb = ha - 1, hb - 1
+        out[hb] = ha
+    n, m = ha - lo, hb - lo
+    dp = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(n - 1, -1, -1):
+        for j in range(m - 1, -1, -1):
+            dp[i][j] = dp[i + 1][j + 1] + 1 if a[lo + i] == b[lo + j] else max(dp[i + 1][j], dp[i][j + 1])
+    i = j = 0
+    while i < n and j < m:
+        if a[lo + i] == b[lo + j]:
+            out[lo + j] = lo + i
+            i, j = i + 1, j + 1
+        elif dp[i + 1][j] >= dp[i][j + 1]:
+            i += 1
+        else:
+            j += 1
+    return out
+
+
+def _pair_gaps(pairs: List[Optional[int]], old: list, new: list) -> List[Optional[int]]:
+    """Take an item that disappeared and one that appeared at the same place as one edited item (e.g. its identity
+    key renamed, sme-sim-common#33): a run of unmatched new items between two matched neighbours (or the list ends)
+    is paired one by one with the unmatched old items between the same neighbours in ``old``, when both runs have
+    the same length and the paired items are both mappings or both not. Anything else stays unpaired.
+    """
+    used = {i for i in pairs if i is not None}
+    j = 0
+    while j < len(new):
+        if pairs[j] is not None:
+            j += 1
+            continue
+        j1 = j
+        while j1 < len(new) and pairs[j1] is None:
+            j1 += 1
+        a = pairs[j - 1] if j > 0 else -1
+        b = pairs[j1] if j1 < len(new) else len(old)
+        if a is not None and b is not None and a < b:
+            gone = [i for i in range(a + 1, b) if i not in used]
+            if len(gone) == j1 - j and all(isinstance(old[i], dict) == isinstance(new[k], dict)
+                                           for i, k in zip(gone, range(j, j1))):
+                for i, k in zip(gone, range(j, j1)):
+                    pairs[k] = i
+                    used.add(i)
+        j = j1
+    return pairs
+
+
+def _lis(seq: List[int]) -> List[int]:
+    """A longest increasing subsequence of ``seq`` (distinct values)."""
+    tails: List[int] = []  # positions in seq
+    prev = [-1] * len(seq)
+    for p, x in enumerate(seq):
+        k = bisect.bisect_left([seq[t] for t in tails], x)
+        if k:
+            prev[p] = tails[k - 1]
+        if k == len(tails):
+            tails.append(p)
+        else:
+            tails[k] = p
+    out: List[int] = []
+    p = tails[-1] if tails else -1
+    while p >= 0:
+        out.append(seq[p])
+        p = prev[p]
+    return out[::-1]
 
 
 def _unmask(old: Any, new: Any, path: str, keys: Mapping[str, Tuple[str, ...]], mask: Optional[str]) -> Any:
@@ -447,6 +563,9 @@ class _Merger:
             raise _Fallback()
         self._detect_style(root)
         self._merge(root, old, new, "", None)
+        return self._apply()
+
+    def _apply(self) -> str:
         out = self.text
         for start, _kind, _seq, end, s in sorted(self.edits, reverse=True):
             out = out[:start] + s + out[end:]
@@ -730,28 +849,40 @@ class _Merger:
         dashes = [self._dash(it) for it in items]
         if any(d is None or not self._owns_line(d) for d in dashes):
             return False
-        pairs = _align(path, old, new, self.keys)
-        matched = [i for i in pairs if i is not None]
-        if matched != sorted(set(matched)):
-            return False  # reordered: rewrite the list
+        pairs = _align(path, old, new, self.keys, loose=True)
+        # items on a longest increasing run stay where they are; the other matched items are moved: their text (with
+        # its comment lines) is cut and inserted at the new place (sme-sim-common#33)
+        stay = set(_lis([i for i in pairs if i is not None]))
         col = self._col(dashes[0])  # type: ignore[arg-type]
         item_path = path + "[]"
         flow_items = all(isinstance(it, (MappingNode, SequenceNode)) and it.flow_style
                          and it.start_mark.line == it.end_mark.line for it in items)
 
+        def first_of(i: int) -> int:
+            return self.starts[self._lead_start(self._line(dashes[i]), col)]  # type: ignore[arg-type]
+
         def end_of(i: int) -> int:
             return self.starts[self._trail_end(self._last_line(items[i]), col) + 1]
 
-        for i in sorted(set(range(len(items))) - set(matched)):
-            first = self._lead_start(self._line(dashes[i]), col)  # type: ignore[arg-type]
-            self._edit(self.starts[first], end_of(i), "")
-        prev: Optional[int] = None
+        moved: Dict[int, str] = {}
         for j, i in enumerate(pairs):
-            if i is not None:
+            if i is not None and i not in stay:
+                frag = self._moved_item(items[i], col, old[i], new[j], path)
+                if frag is None:
+                    return False
+                moved[j] = frag
+        for i in range(len(items)):
+            if i not in stay:  # removed or moved
+                self._edit(first_of(i), end_of(i), "")
+        at = first_of(0)
+        for j, i in enumerate(pairs):
+            if i in stay:
                 self._merge(items[i], old[i], new[j], item_path, self._item_ctx(items[i]))
-                prev = i
+                at = end_of(i)
                 continue
-            at = end_of(prev) if prev is not None else self.starts[self._lead_start(self._line(dashes[0]), col)]  # type: ignore[arg-type]
+            if j in moved:
+                self._edit(at, at, moved[j])
+                continue
             one = self._inline(new[j]) if flow_items and isinstance(new[j], (dict, list)) else None
             was = next((f for v, f in self.donor if _same(v, new[j])), None)
             if was is not None and not flow_items:  # #28: the item as it was written before (undo of a delete)
@@ -761,3 +892,28 @@ class _Merger:
             else:
                 self._edit(at, at, self._indented(self._block([new[j]]), col, first=True))
         return True
+
+    def _moved_item(self, item: Node, col: int, old: Any, new: Any, path: str) -> Optional[str]:
+        """Text of a block list item with its comment lines, merged from ``old`` to ``new``, ready to be inserted at
+        column ``col`` elsewhere in the same list (``None``: it cannot be moved as text)."""
+        dash = self._dash(item)
+        if dash is None:
+            return None
+        first = self._lead_start(self._line(dash), col)
+        last = self._trail_end(self._last_line(item), col)
+        lines = self.lines[first:last + 1]
+        if any(ln.strip() and self._indent_of(ln) < col for ln in lines):
+            return None
+        frag = "".join(ln[col:] if ln.strip() else ln for ln in lines)
+        if not _eq(old, new):
+            sub = _Merger(frag, self.keys, self.donor)
+            sub.indent, sub.indentless = self.indent, self.indentless
+            try:
+                root = yaml.compose(sub.text, Loader=yaml.SafeLoader)
+                if (not isinstance(root, SequenceNode) or root.flow_style or len(root.value) != 1
+                        or not sub._merge_block_seq(root, [old], [new], path)):
+                    return None
+                frag = sub._apply()
+            except _Fallback:
+                return None
+        return self._indented(frag, col, first=True)
