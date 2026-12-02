@@ -214,3 +214,20 @@ def test_redirect_keeps_other_query_params():
     c = TestClient(TokenAuthMiddleware(_redirect_app(), "tok"))
     r = c.get("/p/テ?a=1&token=tok&b=x%20y&c=%E3%83%86", follow_redirects=False)
     assert r.headers["location"] == "/p/%E3%83%86?a=1&b=x+y&c=%E3%83%86"
+
+
+def test_bearer_non_ascii_token():  # #46
+    app = TokenAuthMiddleware(make_app(), "tök")  # fresh client per call: a cookie from a 200 would be kept
+    assert TestClient(app).get("/api/x", headers={"Authorization": "Bearer tök".encode("utf-8")}).status_code == 200
+    assert TestClient(app).get("/api/x", headers={"Authorization": b"Bearer tok"}).status_code == 401
+    assert TestClient(app).get("/api/x", headers={"Authorization": b"Bearer "}).status_code == 401
+    # the test client re-encodes header bytes as UTF-8, so drive the raw ASGI scope for a latin-1 (non-UTF-8) header
+    import asyncio
+    sent = []
+
+    async def send(m):
+        sent.append(m)
+
+    scope = {"type": "http", "method": "GET", "path": "/api/x", "query_string": b"", "headers": [(b"authorization", b"Bearer t\xf6k")]}
+    asyncio.run(app(scope, None, send))
+    assert sent[0]["status"] == 401

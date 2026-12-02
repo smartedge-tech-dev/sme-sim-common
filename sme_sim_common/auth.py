@@ -156,6 +156,9 @@ class TokenAuthMiddleware:
     def _ok(self, value: Optional[str]) -> bool:
         return value is not None and hmac.compare_digest(value.encode("utf-8"), self._token)
 
+    def _ok_bytes(self, value: bytes) -> bool:
+        return hmac.compare_digest(value, self._token)
+
     def cookie_name(self, scope) -> str:
         if self._cookie_name:
             return self._cookie_name
@@ -164,8 +167,14 @@ class TokenAuthMiddleware:
 
     def _authorized(self, scope, headers: dict) -> bool:
         auth = headers.get("authorization", "")
-        if auth[:7].lower() == "bearer " and self._ok(auth[7:].strip()):
-            return True
+        if auth[:7].lower() == "bearer ":
+            # _headers decodes as latin-1 (a lossless byte mapping); recover the raw bytes so a UTF-8 token matches
+            try:
+                raw = auth[7:].strip().encode("latin-1")
+            except UnicodeEncodeError:
+                raw = b""
+            if raw and self._ok_bytes(raw):
+                return True
         if "cookie" in headers:
             jar: SimpleCookie = SimpleCookie()
             try:
