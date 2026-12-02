@@ -163,3 +163,33 @@ def test_delete_undo_after_other_edits_keeps_them_and_the_device_comments():
     for kept in ("# file header", "# b: the meter in cabinet 2", "# trailing note", "# inside b"):
         assert kept in text
     assert text.index("- name: a") < text.index("cabinet 2") < text.index("- name: b") < text.index("- name: c")
+
+
+def test_failed_undo_keeps_the_token_for_a_retry():
+    # #44: a failure other than UndoConflict (here the reload of the restored config fails) does not spend the token
+    eng, c = _client()
+    tok = c.delete("/api/devices/b").json()["undo"]
+
+    def broken(config):
+        raise ValueError("bind failed")
+    eng._build = broken
+    r = c.post(f"/api/undo/{tok}")
+    assert r.status_code == 400 and _names(eng) == ["a", "c"]
+    del eng._build  # the cause is fixed: the same token works
+    assert c.post(f"/api/undo/{tok}").json() == {"ok": True, "runtime_restored": False}
+    assert _names(eng) == ["a", "b", "c"]
+    assert c.post(f"/api/undo/{tok}").status_code == 404  # spent by the success
+
+
+def test_conflicting_undo_spends_the_token():
+    eng, c = _client()
+    tok = c.delete("/api/devices/c").json()["undo"]
+    assert c.post("/api/devices", json={"name": "c", "unit": 7}).status_code == 200
+    assert c.post(f"/api/undo/{tok}").status_code == 409
+    assert c.post(f"/api/undo/{tok}").status_code == 404
+
+
+def test_store_peek_keeps_the_entry():
+    s = UndoStore()
+    tok = s.put(lambda: None, "x")
+    assert s.peek(tok)[0] == "x" and tok in s and s.peek("nope") is None

@@ -254,9 +254,10 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
       ``simulation_hook(engine, rest: dict) -> dict | None`` (sync or async) receives the other fields after
       ``running`` / ``time_scale`` were applied (``set_running`` is then skipped when neither is given); a dict
       result is merged into the response.
-    * ``undo`` (always available, see :mod:`sme_sim_common.undo`): ``POST /api/undo/{token}`` runs and drops a
-      stored entry: 200 ``{"ok": true, "runtime_restored": bool}``, 404 unknown / used / expired token, 409 the
-      entry no longer applies. ``DELETE /api/devices/{name}`` answers ``{"ok": true, "undo": token}``; the undo
+    * ``undo`` (always available, see :mod:`sme_sim_common.undo`): ``POST /api/undo/{token}`` runs a stored
+      entry: 200 ``{"ok": true, "runtime_restored": bool}``, 404 unknown / used / expired token, 409 the entry no
+      longer applies (the token is spent). Any other failure (e.g. 400, the restored config does not apply) keeps
+      the token, so the undo can be retried after fixing the cause (#44). ``DELETE /api/devices/{name}`` answers ``{"ok": true, "undo": token}``; the undo
       puts the device back at its old list position (409 when its key is taken again). A successful import
       answers ``undo`` too; its undo restores the configuration text from before the import (unmasked, comments
       kept) and reloads it; it is 409 once ``engine.config_text`` changed after the import (run / pause and the
@@ -963,13 +964,16 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
 
     if store is not None:
         async def undo_route(request: Request):
-            entry = store.take(request.path_params["token"])
+            token = request.path_params["token"]
+            entry = store.peek(token)  # #44: spent only on success or conflict, not on a retryable failure
             if entry is None:
                 raise bad(404, "unknown or expired undo token")
             try:
                 res = await _call(entry[1])
             except UndoConflict as e:
+                store.discard(token)
                 raise bad(409, f"cannot undo: {e}") from None
+            store.discard(token)
             out = {"ok": True, "runtime_restored": False}
             if isinstance(res, dict):
                 out.update(res)
