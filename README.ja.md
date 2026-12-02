@@ -142,6 +142,11 @@ def test_no_reserved_i18n_keys():
 より広い範囲の書き直しに切り替わります。
 
 - `replace_yaml_block(text, "network", value)`：トップレベルのブロックを 1 つ置き換えます。
+- `merge_yaml_text(engine.config_text, data, keys={"devices": "device_id"}, mask="********")`：現在のテキストを基準に
+  `data` を書き出し、値が変わったノードだけを書き換えます（コメント・キー順・引用符・flow スタイルは保持）。リストは登録した
+  キー（なければ `name` / `id`）で対応付け、mask と同じ値は変更なしとして扱います。`yaml.safe_load(結果) == data` を保証し、
+  できない場合は全体を dump し直します。`BaseEngine` は `config_text` を再生成する箇所すべてでこれを使います。engine に
+  `yaml_identity_keys` / `yaml_mask` を設定してください。
 - `replace_yaml_list_item(text, "chargers", "id", "0123", item)`：`id` が `"0123"`（`str` で比較）の
   リスト項目だけを置き換え、該当がなければ `item` を末尾に追加し、`item=None` なら削除します。
   他の項目の行とコメントはそのまま残ります。

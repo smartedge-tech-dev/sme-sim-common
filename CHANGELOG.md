@@ -6,6 +6,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-02
+
+### Added
+- Layout-preserving YAML write-back (#21). `sme_sim_common.yaml_merge.merge_yaml_text(base_text, new_data,
+  keys=None, *, mask=None)` returns YAML for `new_data` in which only the nodes whose value changed are rewritten:
+  comments, key order, quoting, flow / block style and indentation of everything else stay byte for byte.
+  - The base is the product's current `config_text` (what was loaded, PUT or imported), not the file on disk.
+  - Semantic diff and positions both come from PyYAML (YAML 1.1: unquoted `on` / `off` are bools, `8:30` is 510,
+    dates are dates). The result is verified with `yaml.safe_load(result) == new_data`; when that fails, or the
+    base is empty / JSON / not a mapping / unparsable, the plain `dump_yaml` output is returned (comments lost).
+    No new dependency (ruamel.yaml is not used).
+  - Removed keys / list items go together with the comment lines right above them; new ones are inserted after
+    their predecessor, written with only the fields given and with the file's indentation (and as one-line flow
+    items when the siblings are). A changed quoted string keeps its quote style; flow collections stay flow.
+  - List items are aligned by identity: `keys` maps a list path to a key or a tuple of keys (composite),
+    e.g. `{"devices": "device_id", "devices[].objects": "name", "chargers[].variables": ("component", ...)}`;
+    unregistered lists use `name`, then `id`, when every item has a unique one, else the index when the lengths
+    match, else the list is replaced. A reordered list is rewritten as a whole.
+  - `mask` (e.g. `"********"`): a value equal to it means "unchanged" (the base value is kept, or the key left out),
+    so the placeholder never reaches the text. Byte order mark and CRLF of the base are kept.
+- `sme_sim_common.yaml_merge.config_data(model)`: the data to merge, i.e. the fields that were set
+  (`exclude_unset`, `exclude_none`) with YAML-native types kept (dates stay dates, enums become their value); a
+  nested model edited in place (`cfg.simulation.running = False`) is included (#17) unless it equals the default.
+- `BaseEngine.yaml_identity_keys` (class attribute, list path -> key / tuple of keys) and `BaseEngine.yaml_mask`;
+  `BaseEngine.render_config_text(config, base=None)`.
+
+### Changed
+- Everywhere `config_text` is regenerated it is now merged into the current text instead of re-dumped:
+  `BaseEngine.config_changed()`, `BaseEngine.reload(cfg)` without text, the device routes of `make_base_app`
+  (add / delete / duplicate / config edit and their undo) and imports without a text (Excel). Engines without
+  `render_config_text` (sme-bacnet-sim) get the same in the web routes through `merge_yaml_text(engine.config_text,
+  config_data(cfg), engine.yaml_identity_keys, mask=engine.yaml_mask)` (attributes optional).
+- `BaseEngine` without a text dumps only the fields that were set (first save included), not every default.
+- `BaseEngine.dump_config` may return a `dict` (merged into the current text) or, as before, a `str` (used as is,
+  no merge). Not overridden, the set fields of the config are merged.
+- `PUT /api/config` with a text that contains `engine.yaml_mask` reloads the parsed config without that text
+  (`reload(cfg, None)`): the masked text never becomes `config_text`. Any other PUT text is still kept and saved as
+  sent.
+
+### Product integration
+- BaseEngine products (Modbus, OCPP, SerialHub): nothing is required. Register identity keys for lists whose items
+  have no unique `name` / `id` (`yaml_identity_keys = {...}`) and the mask placeholder (`yaml_mask = "********"`).
+  A `dump_config` override that returns a `str` keeps the old full re-dump: return the dict instead to get the merge
+  (OCPP: the dict of its `model_serializer`). A product that writes the file itself can call `merge_yaml_text`.
+- Own engines (sme-bacnet-sim): call `merge_yaml_text(self.config_text, data, keys)` where `config_text` is
+  regenerated (`config_changed`, `reload(cfg)` without text) and set `yaml_identity_keys` on the engine for the
+  common web routes.
+- Tests that asserted the old re-dump (defaults spelled out, comments dropped) need updating.
+
 ## [1.4.1] - 2026-12-02
 
 ### Fixed

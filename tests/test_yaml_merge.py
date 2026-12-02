@@ -1,0 +1,310 @@
+"""Layout-preserving YAML write-back (sme-sim-common#21): merge_yaml_text, config_data and their wiring."""
+
+import asyncio
+import copy
+import datetime as dt
+import difflib
+import enum
+from typing import List, Optional
+
+import yaml
+from pydantic import BaseModel
+from starlette.testclient import TestClient
+
+from sme_sim_common.config import StrictModel, parse_text
+from sme_sim_common.web import make_base_app
+from sme_sim_common.yaml_merge import config_data, merge_yaml_text
+
+from _sim_fixture import YAML, Config, Engine
+
+DOC = """# Demo site (hand written)
+simulation:
+  tick_seconds: 0.5   # fast
+devices:
+  # the PCS
+  - name: pcs1
+    unit: 1
+    tags: {kind: pcs, mode: "ON"}
+    points:
+      - name: p      # active power
+        value: 1.5
+      - {name: q, value: 0}
+  # the meter
+  - name: meter
+    unit: 2
+    # unit: 9   (old address)
+  # the battery
+  - name: bat
+    unit: 3
+# schedule (YAML 1.1 on purpose)
+schedule:
+  enabled: on
+  start: 8:30
+  day: 2026-12-24
+  label: "OFF"
+  note: 'single'
+"""
+
+
+def changed(a: str, b: str) -> List[str]:
+    return [ln for ln in difflib.unified_diff(a.splitlines(), b.splitlines(), n=0, lineterm="")
+            if ln[:1] in "+-" and not ln.startswith(("+++", "---"))]
+
+
+def merged(new, base=DOC, **kw):
+    out = merge_yaml_text(base, new, **kw)
+    assert yaml.safe_load(out) == new  # #21: the result reads back as the new data (YAML 1.1)
+    return out
+
+
+def data(base=DOC):
+    return copy.deepcopy(yaml.safe_load(base))
+
+
+# ---------------------------------------------------------------- acceptance criteria
+
+
+def test_unchanged_data_returns_text_as_is():
+    assert merge_yaml_text(DOC, data()) == DOC
+
+
+def test_one_field_changes_one_line():
+    new = data()
+    new["devices"][0]["points"][0]["value"] = 2.5
+    out = merged(new)
+    assert changed(DOC, out) == ["-        value: 1.5", "+        value: 2.5"]
+
+
+def test_delete_middle_device_keeps_other_comments():
+    new = data()
+    del new["devices"][1]
+    out = merged(new)
+    assert changed(DOC, out) == ["-  # the meter", "-  - name: meter", "-    unit: 2", "-    # unit: 9   (old address)"]
+    assert "  # the battery\n  - name: bat\n" in out and "  # the PCS\n  - name: pcs1\n" in out
+
+
+def test_add_device_writes_only_given_fields_and_keeps_section_comment():
+    new = data()
+    new["devices"].append({"name": "pv", "unit": 4})
+    new["devices"].insert(1, {"name": "ess"})
+    out = merged(new)
+    assert changed(DOC, out) == ["+  - name: ess", "+  - name: pv", "+    unit: 4"]
+    assert out.index("name: pv") < out.index("# schedule")
+
+
+def test_yaml11_semantics_survive_unrelated_edit():
+    new = data()
+    assert new["schedule"] == {"enabled": True, "start": 510, "day": dt.date(2026, 12, 24), "label": "OFF",
+                               "note": "single"}
+    new["simulation"]["tick_seconds"] = 1.0
+    out = merged(new)
+    assert "  enabled: on\n  start: 8:30\n  day: 2026-12-24\n  label: \"OFF\"\n" in out
+
+
+def test_yaml11_new_values_are_written_so_pyyaml_reads_them_back():
+    new = data()
+    new["schedule"].update(enabled=False, start=600, day=dt.date(2027, 1, 1), label="on", note="8:30")
+    new["schedule"]["extra"] = {"a": "yes", "b": "2026-01-01", "c": "ON"}
+    out = merged(new)
+    assert '  label: "on"\n' in out and "  note: '8:30'\n" in out  # quote style of the old value kept
+    assert "  enabled: false\n" in out and "  start: 600\n" in out and "  day: 2027-01-01\n" in out
+
+
+def test_flow_style_is_kept():
+    new = data()
+    new["devices"][0]["tags"]["mode"] = "OFF"
+    new["devices"][0]["points"][1]["value"] = 7
+    out = merged(new)
+    assert changed(DOC, out) == ['-    tags: {kind: pcs, mode: "ON"}', '+    tags: {kind: pcs, mode: "OFF"}',
+                                 "-      - {name: q, value: 0}", "+      - {name: q, value: 7}"]
+    new["devices"][0]["tags"]["extra"] = 1
+    assert "    tags: {kind: pcs, mode: \"OFF\", extra: 1}\n" in merged(new)
+
+
+def test_removed_key_and_shape_change():
+    new = data()
+    del new["simulation"]["tick_seconds"]
+    new["simulation"]["time_scale"] = 2.0
+    new["devices"][2]["unit"] = [1, 2]
+    out = merged(new)
+    assert "tick_seconds" not in out and "  time_scale: 2.0\n" in out
+    assert "  - name: bat\n    unit:\n      - 1\n      - 2\n" in out  # indented lists like the file
+
+
+def test_multiline_string_is_literal_block():
+    new = data()
+    new["schedule"]["note"] = "line 1\nline 2"
+    assert "  note: |-\n    line 1\n    line 2\n" in merged(new)
+
+
+# ---------------------------------------------------------------- identity keys
+
+
+BAC = """devices:
+  - device_id: 100   # first
+    name: same
+    objects:
+      - name: ai1
+        description: room
+      # second object
+      - name: ai2
+  - device_id: 200
+    name: same
+"""
+
+
+def test_registered_identity_keys():
+    keys = {"devices": "device_id", "devices[].objects": "name"}
+    new = data(BAC)
+    new["devices"][0]["objects"].pop(0)
+    new["devices"].insert(0, {"device_id": 50, "name": "same"})
+    out = merged(new, BAC, keys=keys)
+    assert changed(BAC, out) == ["+  - device_id: 50", "+    name: same", "-      - name: ai1",
+                                 "-        description: room"]
+
+
+def test_composite_identity_key():
+    base = """variables:
+  - {component: A, variable: X, value: 1}
+  # B / X
+  - {component: B, variable: X, value: 2}
+"""
+    keys = {"variables": ("component", "variable")}
+    new = data(base)
+    new["variables"] = [new["variables"][1], {"component": "C", "variable": "X", "value": 3}]
+    new["variables"][0]["value"] = 5
+    out = merged(new, base, keys=keys)
+    assert out == """variables:
+  # B / X
+  - {component: B, variable: X, value: 5}
+  - {component: C, variable: X, value: 3}
+"""
+
+
+def test_auto_identity_id_and_index_fallback():
+    base = "chargers:\n  - id: cp1\n    # note\n    password: x\n  - id: cp2\nlist: [1, 2, 3]\n"
+    new = data(base)
+    new["chargers"].reverse()  # reorder: the list is rewritten, data still right
+    merged(new, base)
+    new = data(base)
+    new["list"][1] = 9
+    assert merged(new, base).endswith("list: [1, 9, 3]\n")
+
+
+# ---------------------------------------------------------------- mask
+
+
+SECRET = """chargers:
+  - id: cp1   # main charger
+    password: s3cret
+mini_csms:
+  auth:
+    credentials:
+      - id: u1
+        password: other
+"""
+
+
+def test_masked_value_means_unchanged():
+    new = data(SECRET)
+    new["chargers"][0]["password"] = "********"
+    new["mini_csms"]["auth"]["credentials"][0]["password"] = "********"
+    out = merge_yaml_text(SECRET, new, mask="********")
+    assert out == SECRET and "********" not in out
+    new["chargers"].append({"id": "cp2", "password": "********"})  # nothing to keep: left out
+    out = merge_yaml_text(SECRET, new, mask="********")
+    assert "********" not in out and yaml.safe_load(out)["chargers"][1] == {"id": "cp2"}
+
+
+def test_masked_put_reloads_from_model(tmp_path):
+    f = tmp_path / "site.yaml"
+    f.write_text(YAML, encoding="utf-8")
+
+    class Masked(Engine):
+        yaml_mask = "********"
+
+    eng = Masked(parse_text(YAML, Config), config_text=YAML, config_path=f)
+    with TestClient(make_base_app(eng, manage_engine=False)) as c:
+        text = YAML.replace("unit: 1", "unit: 1\n    description: '********'")
+        assert c.put("/api/config", content=text).status_code == 200
+        assert "********" not in eng.config_text and "# site comment" in eng.config_text
+
+
+# ---------------------------------------------------------------- fallbacks / encoding
+
+
+def test_fallbacks_dump_plain_yaml():
+    new = {"a": 1, "b": [1, 2]}
+    plain = yaml.safe_dump(new, allow_unicode=True, sort_keys=False)
+    for base in (None, "", "   \n", '{"a": 0}', "a: [unclosed\n", "- just\n- a list\n"):
+        assert merge_yaml_text(base, new) == plain
+
+
+def test_crlf_and_bom_kept():
+    base = "﻿# c\r\na: 1\r\nb: 2\r\n"
+    assert merge_yaml_text(base, {"a": 1, "b": 3}) == "﻿# c\r\na: 1\r\nb: 3\r\n"
+
+
+# ---------------------------------------------------------------- config_data / engine / web
+
+
+class Kind(str, enum.Enum):
+    pcs = "pcs"
+
+
+class Sim(StrictModel):
+    running: bool = True
+
+
+class Cfg(StrictModel):
+    simulation: Sim = Sim()
+    kind: Kind = Kind.pcs
+    day: Optional[dt.date] = None
+    items: List[int] = []
+
+
+def test_config_data_set_fields_native_types_and_touched_nested_model():
+    cfg = Cfg.model_validate({"kind": "pcs", "day": "2026-01-02"})
+    assert config_data(cfg) == {"kind": "pcs", "day": dt.date(2026, 1, 2)}
+    cfg.simulation.running = False  # #17: edited in place, parent's fields_set unchanged
+    assert config_data(cfg)["simulation"] == {"running": False}
+    assert config_data({"x": 1}) == {"x": 1}
+
+
+def test_engine_config_changed_keeps_comments():
+    e = Engine(parse_text(YAML, Config), config_text=YAML)
+    e.config.devices[0].points[0].value = 2.0
+    e.config_changed()
+    assert changed(YAML, e.config_text) == ["-        value: 1.5", "+        value: 2.0"]
+    asyncio.run(e.reload(parse_text(e.config_text.replace("unit: 1", "unit: 5"), Config)))  # reload(cfg), no text
+    assert "  - name: pcs1   # inline comment\n    unit: 5\n" in e.config_text and "# site comment" in e.config_text
+
+
+def test_engine_dump_config_override():
+    class AsDict(Engine):
+        yaml_identity_keys = {"devices": "name"}
+
+        def dump_config(self, config):
+            return {"devices": [{"name": d.name} for d in config.devices]}
+
+    class AsText(Engine):
+        def dump_config(self, config):
+            return "legacy: true\n"
+
+    e = AsDict(parse_text(YAML, Config), config_text=YAML)
+    e.config_changed()
+    assert e.config_text == "# site comment\ndevices:\n  - name: pcs1   # inline comment\n"
+    e = AsText(parse_text(YAML, Config), config_text=YAML)
+    e.config_changed()
+    assert e.config_text == "legacy: true\n"
+
+
+def test_device_edits_keep_comments(tmp_path):
+    eng = Engine(parse_text(YAML, Config), config_text=YAML, config_path=tmp_path / "site.yaml")
+    with TestClient(make_base_app(eng, manage_engine=False)) as c:
+        assert c.post("/api/devices", json={"name": "pcs2", "unit": 2}).status_code == 200
+        assert changed(YAML, eng.config_text) == ["+  - name: pcs2", "+    unit: 2"]
+        put = "# my edit\nsimulation: {tick_seconds: 0.05}\ndevices:\n- name: pcs1\n"
+        assert c.put("/api/config", content=put).status_code == 200
+        assert c.post("/api/config/save").status_code == 200
+        assert (tmp_path / "site.yaml").read_text(encoding="utf-8") == put  # whole-text edit saved as sent

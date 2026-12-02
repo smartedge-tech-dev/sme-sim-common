@@ -1,0 +1,588 @@
+"""Format-preserving YAML write-back (sme-sim-common#21).
+
+:func:`merge_yaml_text` turns "the current config text" plus "the new config data" into new text in which only the
+nodes whose *value* changed are rewritten: comments, key order, quoting, flow / block style and indentation of
+everything else stay byte for byte.
+
+* The semantic diff is computed with PyYAML (``yaml.safe_load``, YAML 1.1: unquoted ``on`` / ``off`` are bools,
+  ``8:30`` is sexagesimal 510, ``2026-01-01`` is a date), the same parser that loads the config.
+* Positions come from the same parser (``yaml.compose``: every node carries its start / end mark), and the edits are
+  text splices: a changed scalar is replaced in place (keeping its quote style when it was quoted), a removed key /
+  list item is cut together with the comment lines right above it, a new key / item is inserted after its predecessor,
+  and a node whose shape changed (scalar <-> collection, block scalar, ...) is rewritten as a whole entry.
+* List items are aligned by identity: a key (or a tuple of keys) registered for the list's path, else ``name`` or
+  ``id`` when every item has a unique one, else by index when the lengths match, else the list is replaced.
+* New content is dumped with PyYAML using the file's indentation (mapping indent, indented / indentless lists).
+* The result is checked: ``yaml.safe_load(result) == new data`` (after mask resolution). If not, or the base text is
+  empty / JSON / not a YAML mapping / does not parse, the plain :func:`sme_sim_common.config.dump_yaml` output of the
+  new data is returned instead (comments are then lost).
+"""
+
+from __future__ import annotations
+
+import bisect
+import datetime as _dt
+import json
+import logging
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+
+import yaml
+from pydantic import BaseModel
+from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
+
+__all__ = ["merge_yaml_text", "config_data", "IdentityKeys", "AUTO_IDENTITY_KEYS"]
+
+log = logging.getLogger("sme_sim_common.yaml_merge")
+
+#: Path of a list -> identity key of its items, or a tuple of keys (composite identity). Paths join mapping keys
+#: with ``.`` and step into list items with ``[]``: ``"devices"``, ``"devices[].objects"``,
+#: ``"mini_csms.auth.credentials"``, ``"chargers[].variables"``.
+IdentityKeys = Mapping[str, Union[str, Sequence[str]]]
+
+#: Keys tried, in order, for lists without a registered identity key.
+AUTO_IDENTITY_KEYS: Tuple[str, ...] = ("name", "id")
+
+_MISSING = object()
+_PLAIN_TYPES = (bool, int, float, str)
+_KEY_MARK = "__sme_sim_common_merge_key__"
+
+
+class _Fallback(Exception):
+    """The text cannot be edited in place: dump the new data instead."""
+
+
+# ---------------------------------------------------------------------------------------------------- model -> dict
+
+
+def config_data(obj: Any) -> Any:
+    """The data of a config to hand to :func:`merge_yaml_text`: for a pydantic model only the fields that were set
+    (``exclude_unset``, ``exclude_none``), so defaults are not spelled out and template overrides stay minimal.
+
+    Values keep the types YAML has natively (``bool`` / ``int`` / ``float`` / ``str`` / ``date`` / ``datetime``);
+    anything else (enums, paths, decimals, times, ...) takes its JSON-mode form. A nested model that was edited in
+    place (``cfg.simulation.running = False``) is kept although its parent never marked the field as set
+    (sme-sim-common#17), unless its data equals the field's default. Anything that is not a model is returned as is.
+    """
+    if not isinstance(obj, BaseModel):
+        return obj
+    return _model_data(obj)
+
+
+def _model_data(m: BaseModel) -> Any:
+    data = _plain(m.model_dump(mode="python", exclude_unset=True, exclude_none=True),
+                  m.model_dump(mode="json", exclude_unset=True, exclude_none=True))
+    if isinstance(data, dict):
+        _add_touched(m, data)
+    return data
+
+
+def _add_touched(m: BaseModel, data: dict) -> None:
+    fields = type(m).model_fields
+    for name, field in fields.items():
+        v = getattr(m, name, None)
+        if isinstance(v, BaseModel):
+            if name in data:
+                if isinstance(data[name], dict):
+                    _add_touched(v, data[name])
+                continue
+            sub = _model_data(v)
+            if not sub:
+                continue
+            try:
+                default = field.get_default(call_default_factory=True)
+            except Exception:  # noqa: BLE001 - a factory needing validated data, ...
+                default = _MISSING
+            if isinstance(default, BaseModel) and _model_data(default) == sub:
+                continue
+            data[name] = sub
+        elif isinstance(v, (list, tuple)) and isinstance(data.get(name), list) and len(v) == len(data[name]):
+            for item, sub in zip(v, data[name]):
+                if isinstance(item, BaseModel) and isinstance(sub, dict):
+                    _add_touched(item, sub)
+
+
+def _plain(py: Any, js: Any) -> Any:
+    if isinstance(py, dict) and isinstance(js, dict) and len(py) == len(js):
+        return {(pk if type(pk) in _PLAIN_TYPES else jk): _plain(pv, jv)
+                for (pk, pv), (jk, jv) in zip(py.items(), js.items())}
+    if isinstance(py, (list, tuple)) and isinstance(js, list) and len(py) == len(js):
+        return [_plain(p, j) for p, j in zip(py, js)]
+    if py is None or type(py) in _PLAIN_TYPES or type(py) in (_dt.date, _dt.datetime):
+        return py
+    return js
+
+
+# ---------------------------------------------------------------------------------------------------- public API
+
+
+def merge_yaml_text(base_text: Optional[str], new_data: Any, keys: Optional[IdentityKeys] = None, *,
+                    mask: Optional[str] = None) -> str:
+    """Return YAML text for ``new_data`` that keeps the layout of ``base_text`` wherever the data did not change.
+
+    ``base_text`` is the product's current config text (``engine.config_text``: what the user last loaded, PUT or
+    imported), not the file on disk. ``new_data`` is a dict (a pydantic model is turned into one with
+    :func:`config_data`); ``keys`` maps list paths to identity keys (see :data:`IdentityKeys`).
+
+    ``mask``: placeholder of a masked secret (e.g. ``"********"``). A value of ``new_data`` equal to it means
+    "unchanged": the value from ``base_text`` is kept (and the key is left out when there is none), so the
+    placeholder never reaches the text.
+
+    Guarantee: ``yaml.safe_load(result) == new_data`` (after mask resolution). Without a usable base (empty, JSON,
+    not a mapping, unparsable) or when an in-place edit cannot be verified, the result is the plain
+    :func:`~sme_sim_common.config.dump_yaml` of the data. Byte order mark and CRLF line ends of the base are kept.
+    """
+    if isinstance(new_data, BaseModel):
+        new_data = config_data(new_data)
+    ks: Dict[str, Tuple[str, ...]] = {p: ((k,) if isinstance(k, str) else tuple(k)) for p, k in (keys or {}).items()}
+    text = base_text or ""
+    bom = text.startswith("﻿")
+    if bom:
+        text = text[1:]
+    crlf = "\r\n" in text
+    if crlf:
+        text = text.replace("\r\n", "\n")
+
+    old: Any = _MISSING
+    if text.strip() and not _is_json(text):
+        try:
+            old = yaml.safe_load(text)
+        except yaml.YAMLError:
+            old = _MISSING
+    eff = _unmask(None if old is _MISSING else old, new_data, "", ks, mask)
+    if eff is _MISSING:
+        eff = {}
+
+    out: Optional[str] = None
+    if isinstance(old, dict) and isinstance(eff, dict) and eff:
+        if old == eff:
+            return base_text or ""
+        try:
+            out = _Merger(text, ks).run(old, eff)
+            if yaml.safe_load(out) != eff:
+                log.debug("in-place YAML merge did not round-trip; dumping the whole document")
+                out = None
+        except _Fallback:
+            out = None
+        except Exception:  # noqa: BLE001 - never lose a save over the layout
+            log.debug("in-place YAML merge failed; dumping the whole document", exc_info=True)
+            out = None
+    if out is None:
+        out = _dump(eff)
+    if crlf:
+        out = out.replace("\n", "\r\n")
+    return ("﻿" if bom else "") + out
+
+
+def _dump(data: Any) -> str:
+    return yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
+
+
+def _is_json(text: str) -> bool:
+    s = text.lstrip()
+    if not s.startswith(("{", "[")):
+        return False
+    try:
+        json.loads(s)
+    except ValueError:
+        return False
+    return True
+
+
+# ---------------------------------------------------------------------------------------------------- alignment
+
+
+def _join(path: str, key: Any) -> str:
+    return f"{path}.{key}" if path else str(key)
+
+
+def _index(items: list, ks: Tuple[str, ...], strict: bool) -> Optional[dict]:
+    if not all(isinstance(it, dict) for it in items):
+        return None
+    if strict and not all(all(k in it for k in ks) for it in items):
+        return None
+    out: dict = {}
+    try:
+        for i, it in enumerate(items):
+            ident = tuple(it.get(k) for k in ks)
+            if ident in out:
+                return None
+            out[ident] = i
+    except TypeError:  # unhashable identity value
+        return None
+    return out
+
+
+def _align(path: str, old: list, new: list, keys: Mapping[str, Tuple[str, ...]]) -> List[Optional[int]]:
+    """For every item of ``new`` the index of the same item in ``old`` (``None`` = new item)."""
+    spec = keys.get(path)
+    for ks, strict in ([(spec, False)] if spec else [((k,), True) for k in AUTO_IDENTITY_KEYS]):
+        oi, ni = _index(old, ks, strict), _index(new, ks, strict)
+        if oi is not None and ni is not None and (old or new):
+            return [oi.get(ident) for ident in ni]
+    if len(old) == len(new):
+        return list(range(len(new)))
+    return [None] * len(new)
+
+
+def _unmask(old: Any, new: Any, path: str, keys: Mapping[str, Tuple[str, ...]], mask: Optional[str]) -> Any:
+    if mask is None:
+        return new
+    if isinstance(new, str) and new == mask:
+        return old if old is not None else _MISSING
+    if isinstance(new, dict):
+        o = old if isinstance(old, dict) else {}
+        out = {}
+        for k, v in new.items():
+            r = _unmask(o.get(k), v, _join(path, k), keys, mask)
+            if r is not _MISSING:
+                out[k] = r
+        return out
+    if isinstance(new, list):
+        o = old if isinstance(old, list) else []
+        pairs = _align(path, o, new, keys)
+        res = []
+        for v, i in zip(new, pairs):
+            r = _unmask(o[i] if i is not None else None, v, path + "[]", keys, mask)
+            if r is not _MISSING:
+                res.append(r)
+        return res
+    return new
+
+
+# ---------------------------------------------------------------------------------------------------- text merge
+
+
+class _Merger:
+    def __init__(self, text: str, keys: Mapping[str, Tuple[str, ...]]):
+        if not text.endswith("\n"):
+            text += "\n"
+        self.text = text
+        self.keys = keys
+        self.lines = text.splitlines(keepends=True)
+        self.starts = [0]
+        for ln in self.lines:
+            self.starts.append(self.starts[-1] + len(ln))
+        self.edits: List[Tuple[int, int, int, int, str]] = []  # (start, kind, seq, end, text); kind 0 insert 1 cut
+        self.constructor = yaml.SafeLoader("")
+        self.indent = 2
+        self.indentless = True
+
+    # ---- driver
+
+    def run(self, old: dict, new: dict) -> str:
+        root = yaml.compose(self.text, Loader=yaml.SafeLoader)
+        if not isinstance(root, MappingNode) or root.flow_style:
+            raise _Fallback()
+        self._detect_style(root)
+        self._merge(root, old, new, "", None)
+        out = self.text
+        for start, _kind, _seq, end, s in sorted(self.edits, reverse=True):
+            out = out[:start] + s + out[end:]
+        return out
+
+    # ---- style
+
+    def _detect_style(self, root: Node) -> None:
+        indents: Dict[int, int] = {}
+        seq_votes = [0, 0]  # [indentless, indented]
+
+        def walk(n: Node) -> None:
+            if isinstance(n, MappingNode):
+                for k, v in n.value:
+                    if not n.flow_style and isinstance(v, MappingNode) and not v.flow_style and v.value:
+                        d = v.value[0][0].start_mark.column - k.start_mark.column
+                        if d > 0:
+                            indents[d] = indents.get(d, 0) + 1
+                    if not n.flow_style and isinstance(v, SequenceNode) and not v.flow_style and v.value:
+                        dash = self._dash(v.value[0])
+                        if dash is not None:
+                            seq_votes[0 if self._col(dash) == k.start_mark.column else 1] += 1
+                    walk(v)
+            elif isinstance(n, SequenceNode):
+                for it in n.value:
+                    walk(it)
+
+        walk(root)
+        if indents:
+            best = max(indents, key=lambda d: indents[d])
+            if 2 <= best <= 9:
+                self.indent = best
+        self.indentless = seq_votes[0] >= seq_votes[1]
+
+    def _dumper(self) -> type:
+        keep_indentless = self.indentless
+
+        class D(yaml.SafeDumper):
+            def increase_indent(self, flow: bool = False, indentless: bool = False) -> None:  # type: ignore[override]
+                return super().increase_indent(flow, indentless if keep_indentless else False)
+
+        def str_rep(dumper: yaml.SafeDumper, s: str) -> Any:
+            if "\n" in s.rstrip("\n"):
+                return dumper.represent_scalar("tag:yaml.org,2002:str", s, style="|")
+            return dumper.represent_str(s)
+
+        D.add_representer(str, str_rep)
+        return D
+
+    def _block(self, data: Any) -> str:
+        return yaml.dump(data, Dumper=self._dumper(), allow_unicode=True, sort_keys=False, default_flow_style=False,
+                         indent=self.indent, width=1 << 20)
+
+    def _inline(self, value: Any, style: Optional[str] = None) -> Optional[str]:
+        """One-line flow rendering of ``value`` (``None`` when it needs several lines)."""
+        cands = []
+        if style in ('"', "'") and isinstance(value, str):
+            cands.append(style)
+        cands.append(None)
+        for st in cands:
+            s = yaml.dump(value, Dumper=yaml.SafeDumper, allow_unicode=True, sort_keys=False, default_flow_style=True,
+                          default_style=st, width=1 << 20)
+            if s.endswith("\n...\n"):
+                s = s[:-5]
+            s = s.rstrip("\n")
+            if "\n" in s or not s:
+                continue
+            try:
+                if yaml.safe_load(s) == value:
+                    return s
+            except yaml.YAMLError:
+                continue
+        return None
+
+    # ---- positions
+
+    def _line(self, idx: int) -> int:
+        return bisect.bisect_right(self.starts, idx) - 1
+
+    def _col(self, idx: int) -> int:
+        return idx - self.starts[self._line(idx)]
+
+    def _owns_line(self, idx: int) -> bool:
+        return self.text[self.starts[self._line(idx)]:idx].strip() == ""
+
+    def _dash(self, item: Node) -> Optional[int]:
+        """Index of the ``-`` of a block sequence item."""
+        j = item.start_mark.index - 1
+        while j >= 0 and self.text[j] in " \t\n":
+            j -= 1
+        return j if j >= 0 and self.text[j] == "-" else None
+
+    def _last_line(self, node: Node) -> int:
+        if isinstance(node, ScalarNode) or node.flow_style or not node.value:
+            m = node.end_mark
+            line = m.line if m.column > 0 or m.index == node.start_mark.index else m.line - 1
+            return max(line, node.start_mark.line)
+        if isinstance(node, MappingNode):
+            k, v = node.value[-1]
+            return max(k.start_mark.line, self._last_line(v))
+        return self._last_line(node.value[-1])
+
+    @staticmethod
+    def _indent_of(line: str) -> int:
+        return len(line) - len(line.lstrip(" "))
+
+    def _is_comment(self, n: int) -> bool:
+        return 0 <= n < len(self.lines) and self.lines[n].lstrip().startswith("#")
+
+    def _lead_start(self, line: int, col: int) -> int:
+        """First line of the comment block right above ``line`` written at column ``col`` (``line`` if none)."""
+        while self._is_comment(line - 1) and self._indent_of(self.lines[line - 1]) == col:
+            line -= 1
+        return line
+
+    def _trail_end(self, line: int, col: int) -> int:
+        """Last line of the entry ending at ``line``, including comment lines indented deeper than ``col``."""
+        while self._is_comment(line + 1) and self._indent_of(self.lines[line + 1]) > col:
+            line += 1
+        return line
+
+    # ---- edits
+
+    def _edit(self, start: int, end: int, s: str) -> None:
+        self.edits.append((start, 0 if start == end else 1, len(self.edits), end, s))
+
+    def _indented(self, block: str, col: int, first: bool) -> str:
+        pad = " " * col
+        lines = block.splitlines(keepends=True)
+        return "".join((pad if (i or first) and ln.strip() else "") + ln for i, ln in enumerate(lines))
+
+    # ---- contexts: how to rewrite a node as a whole
+
+    def _entry_ctx(self, k: Node, v: Node) -> Callable[[Any], None]:
+        def replace(value: Any) -> None:
+            col = k.start_mark.column
+            end_line = self._trail_end(self._last_line(v), col)
+            block = self._block({_KEY_MARK: value})
+            block = block.replace(_KEY_MARK, self.text[k.start_mark.index:k.end_mark.index], 1)
+            self._edit(k.start_mark.index, self.starts[end_line + 1], self._indented(block, col, first=False))
+        return replace
+
+    def _item_ctx(self, item: Node) -> Optional[Callable[[Any], None]]:
+        dash = self._dash(item)
+        if dash is None:
+            return None
+
+        def replace(value: Any) -> None:
+            col = self._col(dash)
+            end_line = self._trail_end(self._last_line(item), col)
+            self._edit(dash, self.starts[end_line + 1], self._indented(self._block([value]), col, first=False))
+        return replace
+
+    def _flow_ctx(self, node: Node, parent_ctx: Optional[Callable[[Any], None]]) -> Callable[[Any], None]:
+        """Rewrite a flow collection in place (one line), else through ``parent_ctx``."""
+        def replace(value: Any) -> None:
+            s = self._inline(value)
+            if s is not None:
+                self._edit(node.start_mark.index, node.end_mark.index, s)
+            elif parent_ctx is not None:
+                parent_ctx(value)
+            else:
+                raise _Fallback()
+        return replace
+
+    # ---- merge
+
+    def _merge(self, node: Node, old: Any, new: Any, path: str, ctx: Optional[Callable[[Any], None]]) -> None:
+        if type(old) is type(new) and old == new:
+            return
+
+        def rewrite(value: Any) -> None:
+            if ctx is None:
+                raise _Fallback()
+            ctx(value)
+
+        if isinstance(node, MappingNode) and isinstance(old, dict) and isinstance(new, dict) and new:
+            if node.flow_style:
+                pairs = self._map_pairs(node, old)
+                added = {key: val for key, val in new.items() if key not in old}
+                tail = self._inline(added)[1:-1] if added else ""
+                close = node.end_mark.index - 1
+                if (pairs is not None and set(old) <= set(new) and (not added or tail)
+                        and self.text[close:close + 1] == "}"):
+                    fctx = self._flow_ctx(node, ctx)
+                    for key, k, v in pairs:
+                        self._merge(v, old[key], new[key], _join(path, key), self._scalar_or(v, fctx, new))
+                    if added:  # append before the closing brace: {a: 1} -> {a: 1, b: 2}
+                        j = close
+                        while j > node.start_mark.index + 1 and self.text[j - 1] in " \t":
+                            j -= 1
+                        self._edit(j, j, (", " if pairs else "") + tail)
+                else:
+                    self._flow_ctx(node, ctx)(new)
+                return
+            if not self._merge_block_map(node, old, new, path):
+                rewrite(new)
+            return
+        if isinstance(node, SequenceNode) and isinstance(old, list) and isinstance(new, list) and new:
+            if node.flow_style:
+                fctx = self._flow_ctx(node, ctx)
+                if len(old) == len(new) == len(node.value) and _align(path, old, new, self.keys) == list(range(len(new))):
+                    for it, o, n in zip(node.value, old, new):
+                        self._merge(it, o, n, path + "[]", self._scalar_or(it, fctx, new))
+                else:
+                    fctx(new)
+                return
+            if not self._merge_block_seq(node, old, new, path):
+                rewrite(new)
+            return
+        if isinstance(node, ScalarNode) and not isinstance(new, (dict, list)) and node.style not in ("|", ">"):
+            s = self._inline(new, node.style)
+            if s is not None:
+                start, end = node.start_mark.index, node.end_mark.index
+                if start == end and self.text[start - 1:start] in (":", "-"):
+                    s = " " + s
+                self._edit(start, end, s)
+                return
+        if (isinstance(node, (MappingNode, SequenceNode)) and node.flow_style and node.value
+                and isinstance(new, (dict, list))):
+            self._flow_ctx(node, ctx)(new)
+            return
+        rewrite(new)
+
+    @staticmethod
+    def _scalar_or(child: Node, fctx: Callable[[Any], None], whole: Any) -> Callable[[Any], None]:
+        """Inside a flow collection a child that cannot be edited alone makes the whole collection re-rendered."""
+        def replace(_value: Any) -> None:
+            fctx(whole)
+        return replace
+
+    def _map_pairs(self, node: MappingNode, old: dict) -> Optional[List[Tuple[Any, Node, Node]]]:
+        out = []
+        seen = set()
+        for k, v in node.value:
+            if k.tag == "tag:yaml.org,2002:merge":
+                return None
+            try:
+                key = self.constructor.construct_object(k, deep=True)
+                hash(key)
+            except Exception:  # noqa: BLE001
+                return None
+            if key in seen or key not in old:
+                return None
+            seen.add(key)
+            out.append((key, k, v))
+        if len(out) != len(old):
+            return None
+        return out
+
+    def _merge_block_map(self, node: MappingNode, old: dict, new: dict, path: str) -> bool:
+        pairs = self._map_pairs(node, old)
+        if pairs is None:
+            return False
+        col = pairs[0][1].start_mark.column
+        cuts = []
+        for n, (key, k, v) in enumerate(pairs):
+            if key not in new:
+                if not self._owns_line(k.start_mark.index):
+                    return False
+                # comments above the first top-level key are the file header: they stay
+                first = k.start_mark.line if (n == 0 and not path) else self._lead_start(k.start_mark.line, col)
+                last = self._trail_end(self._last_line(v), col)
+                cuts.append((self.starts[first], self.starts[last + 1]))
+        for start, end in cuts:
+            self._edit(start, end, "")
+        for key, k, v in pairs:
+            if key in new:
+                self._merge(v, old[key], new[key], _join(path, key), self._entry_ctx(k, v))
+        added = {key: val for key, val in new.items() if key not in old}
+        if added:
+            _key, k, v = pairs[-1]
+            at = self.starts[self._trail_end(self._last_line(v), col) + 1]
+            self._edit(at, at, self._indented(self._block(added), col, first=True))
+        return True
+
+    def _merge_block_seq(self, node: SequenceNode, old: list, new: list, path: str) -> bool:
+        items = node.value
+        if len(items) != len(old):
+            return False
+        dashes = [self._dash(it) for it in items]
+        if any(d is None or not self._owns_line(d) for d in dashes):
+            return False
+        pairs = _align(path, old, new, self.keys)
+        matched = [i for i in pairs if i is not None]
+        if matched != sorted(set(matched)):
+            return False  # reordered: rewrite the list
+        col = self._col(dashes[0])  # type: ignore[arg-type]
+        item_path = path + "[]"
+        flow_items = all(isinstance(it, (MappingNode, SequenceNode)) and it.flow_style
+                         and it.start_mark.line == it.end_mark.line for it in items)
+
+        def end_of(i: int) -> int:
+            return self.starts[self._trail_end(self._last_line(items[i]), col) + 1]
+
+        for i in sorted(set(range(len(items))) - set(matched)):
+            first = self._lead_start(self._line(dashes[i]), col)  # type: ignore[arg-type]
+            self._edit(self.starts[first], end_of(i), "")
+        prev: Optional[int] = None
+        for j, i in enumerate(pairs):
+            if i is not None:
+                self._merge(items[i], old[i], new[j], item_path, self._item_ctx(items[i]))
+                prev = i
+                continue
+            at = end_of(prev) if prev is not None else self.starts[self._lead_start(self._line(dashes[0]), col)]  # type: ignore[arg-type]
+            one = self._inline(new[j]) if flow_items and isinstance(new[j], (dict, list)) else None
+            if one is not None:  # siblings are one-line flow collections: write the new item the same way
+                self._edit(at, at, " " * col + "- " + one + "\n")
+            else:
+                self._edit(at, at, self._indented(self._block([new[j]]), col, first=True))
+        return True
