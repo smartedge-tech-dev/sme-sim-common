@@ -28,7 +28,65 @@ import yaml
 from .config import dump_yaml, write_config_text
 from .yaml_merge import config_data, merge_yaml_text
 
-__all__ = ["EngineProtocol", "BaseEngine", "clock_as_written", "deliberate_clock_keys"]
+__all__ = ["EngineProtocol", "BaseEngine", "ConfigEditLock", "engine_config_lock", "clock_as_written",
+           "deliberate_clock_keys"]
+
+
+class ConfigEditLock:
+    """The engine's config edit lock (sme-sim-common#42): hold it across a whole "read ``engine.config`` /
+    ``config_text`` -> change -> ``reload``" so concurrent edits never work on a stale snapshot. Every
+    read-modify-write route of :func:`~sme_sim_common.web.make_base_app` holds it; a product route doing the same
+    uses ``async with engine.config_lock:``. Reentrant within one asyncio task, so a hook or undo entry called
+    while a common route holds it may take it again."""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._owner: Optional[asyncio.Task] = None
+        self._depth = 0
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    async def acquire(self) -> bool:
+        task = asyncio.current_task()
+        if task is not None and self._owner is task:
+            self._depth += 1
+            return True
+        await self._lock.acquire()
+        self._owner, self._depth = task, 1
+        return True
+
+    def release(self) -> None:
+        if self._depth == 0 or self._owner is not asyncio.current_task():
+            raise RuntimeError("config edit lock released by a task that does not hold it")
+        self._depth -= 1
+        if self._depth == 0:
+            self._owner = None
+            self._lock.release()
+
+    async def __aenter__(self) -> "ConfigEditLock":
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        self.release()
+
+
+_PLAIN_LOCKS: Dict[int, Any] = {}  # id -> (engine, lock) for engines that take no attributes
+
+
+def engine_config_lock(engine: Any) -> Any:
+    """The config edit lock of ``engine``: its ``config_lock`` (:attr:`BaseEngine.config_lock`, or one the product
+    set itself), else a :class:`ConfigEditLock` created now and stored as ``engine.config_lock``."""
+    lock = getattr(engine, "config_lock", None)
+    if lock is not None and hasattr(lock, "__aenter__"):
+        return lock
+    lock = ConfigEditLock()
+    try:
+        engine.config_lock = lock
+    except (AttributeError, TypeError):  # __slots__ / read-only engines: keep it here (engine held, id stays unique)
+        return _PLAIN_LOCKS.setdefault(id(engine), (engine, lock))[1]
+    return lock
 
 log = logging.getLogger("sme_sim_common.engine")
 
@@ -364,6 +422,14 @@ class BaseEngine(abc.ABC):
             while len(cache) > 4:
                 cache.pop(next(iter(cache)))
         return cache[text]
+
+    @property
+    def config_lock(self) -> ConfigEditLock:
+        """Config edit lock (:class:`ConfigEditLock`, created on first use; sme-sim-common#42)."""
+        lock = self.__dict__.get("_config_lock")
+        if lock is None:
+            lock = self.__dict__["_config_lock"] = ConfigEditLock()
+        return lock
 
     # ------------------------------------------------------------ unsaved changes
 

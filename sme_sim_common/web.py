@@ -293,6 +293,13 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
     ``features`` maps a feature name to ``False`` to switch it off (default: on when its dependency is given).
     ``config_model`` defaults to ``type(engine.config)``, ``config_path`` to ``engine.config_path``.
     ``GET /`` serves ``static_dir/index.html`` with :data:`VERSION_TOKEN` replaced by the common version.
+    Config edit lock (#42): ``PUT /api/config``, ``POST /api/config/save`` / ``/api/config/import`` /
+    ``/api/simulation``, the device create / duplicate / delete / config PUT routes, ``POST /api/undo/{token}`` and
+    the behavior PUT run under ``engine.config_lock`` (:class:`~sme_sim_common.engine.ConfigEditLock`, also
+    ``app.state.config_lock``; engines that are not a ``BaseEngine`` get one), so concurrent edits are serialized.
+    A product route that reads the config, changes it and reloads holds the same lock (``async with
+    engine.config_lock:``); it is reentrant within a task, so hooks and undo entries called under it may take it.
+
     Errors are ``bad()`` exceptions rendered by :func:`error_response`. A ``PUT /api/config`` /
     ``PUT /api/devices/{device}/config`` body that does not parse or validate answers 400 with located errors
     (:func:`sme_sim_common.config_errors.config_put_error`: ``detail`` / ``error`` one string, plus ``errors`` and
@@ -315,6 +322,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
     from .config import atomic_write_text, parse_text, write_config_text
     from .config import ConfigTextError, load_yaml
     from .config_errors import config_put_error, locate_errors
+    from .engine import engine_config_lock
     from .undo import UndoConflict, UndoStore
     from .xlsx import RowError, RowMessage, XlsxUnavailable, error_details, pydantic_errors
     from .config import _as_json_text
@@ -471,6 +479,17 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             raise bad(400, f"the request body is not UTF-8 text (invalid byte 0x{raw[e.start]:02x} at line {line}, "
                            f"byte {e.start}); send the configuration encoded as UTF-8") from None
 
+    # #42: one config edit lock per engine (engine.config_lock, app.state.config_lock), held across every
+    # read-modify-write route below so concurrent edits never reload a stale snapshot over each other
+    edit_lock = engine_config_lock(engine)
+
+    def locked(fn):
+        async def run(request: Request):
+            async with edit_lock:
+                return await fn(request)
+        run.__name__, run.__doc__ = fn.__name__, fn.__doc__
+        return run
+
     async def apply(cfg, text: Optional[str] = None) -> None:
         try:
             await engine.reload(cfg, text)
@@ -549,8 +568,8 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
     routes: list = [Route("/healthz", healthz),
                     Route("/api/version", api_version), Route("/api/state", api_state),
                     Route("/api/config", config_get, methods=["GET"]),
-                    Route("/api/config", config_put, methods=["PUT"]),
-                    Route("/api/config/save", config_save, methods=["POST"])]
+                    Route("/api/config", locked(config_put), methods=["PUT"]),
+                    Route("/api/config/save", locked(config_save), methods=["POST"])]
 
     # ---- simulation
 
@@ -578,7 +597,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                 resp.update(extra)
             return JSONResponse(resp)
 
-        routes.append(Route("/api/simulation", simulation, methods=["POST"]))
+        routes.append(Route("/api/simulation", locked(simulation), methods=["POST"]))
 
     # ---- xlsx
 
@@ -698,7 +717,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                 out["undo"] = store.put(undo_import, what)
             return JSONResponse(out)
 
-        routes.append(Route("/api/config/import", config_import, methods=["POST"]))
+        routes.append(Route("/api/config/import", locked(config_import), methods=["POST"]))
 
     # ---- devices (= items of the top-level list ``devices_attr``)
 
@@ -934,11 +953,11 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                                        + (f" (renamed to {new})" if new != device_key_of(old) else ""))
             return JSONResponse({"ok": True, "name": new})
 
-        routes += [Route("/api/devices", device_create, methods=["POST"]),
-                   Route("/api/devices/{device}/duplicate", device_duplicate, methods=["POST"]),
-                   Route("/api/devices/{device}", device_delete, methods=["DELETE"]),
+        routes += [Route("/api/devices", locked(device_create), methods=["POST"]),
+                   Route("/api/devices/{device}/duplicate", locked(device_duplicate), methods=["POST"]),
+                   Route("/api/devices/{device}", locked(device_delete), methods=["DELETE"]),
                    Route("/api/devices/{device}/config", device_config_get, methods=["GET"]),
-                   Route("/api/devices/{device}/config", device_config_put, methods=["PUT"])]
+                   Route("/api/devices/{device}/config", locked(device_config_put), methods=["PUT"])]
 
     # ---- undo (entries put by the delete / import routes above or by the product through app.state.undo)
 
@@ -956,7 +975,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                 out.update(res)
             return JSONResponse(out)
 
-        routes.append(Route("/api/undo/{token}", undo_route, methods=["POST"]))
+        routes.append(Route("/api/undo/{token}", locked(undo_route), methods=["POST"]))
 
     # ---- behaviors: parameter schema for every product, editing only with the product's apply hook
 
@@ -1058,7 +1077,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             except (TypeError, ValueError):  # the behavior is applied: never answer that with a 500
                 return JSONResponse({"ok": True, "behavior": spec})
 
-        routes.append(Route("/api/devices/{device}/points/{point}/behavior", behavior_put, methods=["PUT"]))
+        routes.append(Route("/api/devices/{device}/points/{point}/behavior", locked(behavior_put), methods=["PUT"]))
 
     # ---- live updates: first a snapshot, then the engine's messages ("reload" -> a fresh snapshot)
 
@@ -1131,6 +1150,7 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
     app.state.features = on
     app.add_middleware(SaveTracker, engine=engine)
     app.state.undo = store
+    app.state.config_lock = edit_lock
     mount_common(app)
     if static is not None:
         mount_product_static(app, static)

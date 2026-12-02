@@ -173,6 +173,10 @@ subclass, or a hook passed to `make_base_app`. Implement one only when the case 
 - `BaseEngine.locate_import_error(filename, located_error) -> (row, column) | None`: when your importer knows
   which row / column of the uploaded file produced a config path (#39); `make_base_app(import_locate=...)` takes
   precedence when given.
+- `engine.config_lock` (also `app.state.config_lock`; a reentrant `ConfigEditLock`, created by common for
+  every engine): not overridden but used. Common's read-modify-write routes (config PUT / import / save, device
+  edits, undo, behavior PUT) hold it; a product route that reads `engine.config` / `config_text`, changes it and
+  reloads must run under `async with engine.config_lock:` too, or concurrent edits overwrite each other (#42).
 - `BaseEngine.is_dirty()`: when "differs from the saved file" needs another comparison (e.g. masked secrets).
 - `make_base_app(behavior_targets_hook=...)`: which points of a device take a behavior, and which types (see
   Extension points).
