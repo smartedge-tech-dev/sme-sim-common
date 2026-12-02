@@ -103,3 +103,49 @@ def test_clock_written_by_the_user_is_kept_as_written():
     assert c.post("/api/devices", json={"name": "c", "unit": 3}).status_code == 200
     _paused(eng)
     assert _sim_block(eng.config_text) == {"running": True, "time_scale": 2}
+
+
+def _keys(eng):
+    return set(eng.__dict__.get("_clock_keys") or ())
+
+
+def test_clock_record_is_reset_by_a_user_text(tmp_path):
+    # #30: PUT /api/config, an import with text and an undo restoring a text replace the clock record: the
+    # text's clock is the file's
+    eng, c = _client(NO_SIM)
+    assert _keys(eng) == {"running", "time_scale"}
+    assert c.put("/api/config", content="simulation:\n  running: false\n" + NO_SIM).status_code == 200
+    assert _keys(eng) == set() and eng.running is False
+    assert c.post("/api/devices", json={"name": "c", "unit": 3}).status_code == 200
+    assert _sim_block(eng.config_text) == {"running": False}  # the user's own value stays written
+    c.post("/api/simulation", json={"time_scale": 5})
+    assert _keys(eng) == {"running", "time_scale"}
+    tok = c.post("/api/config/import", files={"file": ("n.yaml", NEW.encode())}).json()["undo"]
+    assert _keys(eng) == set()
+    c.post("/api/simulation", json={"running": True, "time_scale": 3})
+    assert c.post(f"/api/undo/{tok}").json()["ok"]
+    assert (eng.running, eng.time_scale) == (True, 3.0)  # #17: kept over the undo
+    assert c.post("/api/devices", json={"name": "d", "unit": 4}).status_code == 200
+    assert _sim_block(eng.config_text) == {"running": False}  # the restored text's value, not the run-time one
+
+
+def test_clock_set_through_the_config_is_written():
+    # #30: a deliberate structured change of simulation.running / time_scale is written and ends the record
+    eng, c = _client(WITH_SIM)
+    eng.config.simulation.running = True
+    eng.config.simulation.time_scale = 2.0
+    eng.config_changed()
+    assert _sim_block(eng.config_text) == {"tick_seconds": 0.1, "running": True, "time_scale": 2.0}
+    assert _keys(eng) == set()
+
+
+def test_clock_set_by_an_import_without_text_is_written():
+    # #30: an import whose config sets its own clock (re-rendered, no text) writes it
+    imported = "simulation:\n  running: true\n  time_scale: 2\n" + NEW
+    eng = Engine(parse_text(NO_SIM, Config), config_text=NO_SIM)
+    c = TestClient(make_base_app(eng, manage_engine=False, import_hooks={
+        ".yaml": lambda e, files: (parse_text(imported, Config), [])}))
+    c.post("/api/simulation", json={"running": False, "time_scale": 5})
+    assert c.post("/api/config/import", files={"file": ("n.yaml", b"x")}).status_code == 200
+    assert _sim_block(eng.config_text) == {"running": True, "time_scale": 2}
+    assert (eng.running, eng.time_scale) == (True, 2.0) and _keys(eng) == set()

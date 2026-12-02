@@ -27,12 +27,42 @@ import yaml
 from .config import dump_yaml, write_config_text
 from .yaml_merge import config_data, merge_yaml_text
 
-__all__ = ["EngineProtocol", "BaseEngine"]
+__all__ = ["EngineProtocol", "BaseEngine", "clock_as_written"]
 
 log = logging.getLogger("sme_sim_common.engine")
 
 _UNPARSABLE = object()
 
+
+def clock_as_written(data: Any, base: str, runtime: Dict[str, Any]) -> Any:
+    """``data`` (config data about to be merged into ``base``) with the run-time clock kept out
+    (sme-sim-common#30): each ``simulation`` key of ``runtime`` (``{"running": False, "time_scale": 5.0}``, the
+    values the engine runs with) whose value in ``data`` equals the run-time value is put back to what ``base``
+    says, or left out when ``base`` has none. A value different from the run-time one was set through the config
+    on purpose and is kept. Used by :meth:`BaseEngine.render_config_text` and by the web layer's re-render of
+    engines without it."""
+    if not runtime or not isinstance(data, dict) or not isinstance(data.get("simulation"), dict):
+        return data
+    try:
+        old = yaml.safe_load(base) if base and base.strip() else None
+    except yaml.YAMLError:
+        old = None
+    old = old if isinstance(old, dict) else {}
+    old_sim = old.get("simulation") if isinstance(old.get("simulation"), dict) else {}
+    sim = dict(data["simulation"])
+    for k, v in runtime.items():
+        if k not in sim or sim[k] != v:
+            continue
+        if k in old_sim:
+            sim[k] = old_sim[k]
+        else:
+            del sim[k]
+    data = dict(data)
+    if sim or "simulation" in old:
+        data["simulation"] = sim
+    else:
+        del data["simulation"]
+    return data
 
 @runtime_checkable
 class EngineProtocol(Protocol):
@@ -187,35 +217,38 @@ class BaseEngine(abc.ABC):
         if not base.strip() and self.config_path is not None and self.config_path.suffix.lower() == ".json":
             base = "{}\n"  # #29: no text yet for a .json file: render JSON, not YAML
         data = self._clock_as_written(data, base)
-        return merge_yaml_text(base, data, self.yaml_identity_keys, mask=self.yaml_mask,
-                               normalize=self.yaml_normalize, donor=donor)
+        out = merge_yaml_text(base, data, self.yaml_identity_keys, mask=self.yaml_mask,
+                              normalize=self.yaml_normalize, donor=donor)
+        self._rendered_text = out  # reload() tells a re-rendered text from a user-provided one (#30)
+        return out
 
     def _clock_as_written(self, data: Any, base: str) -> Any:
         """``data`` with the run-time clock (``simulation.running`` / ``time_scale`` changed by :meth:`set_running`)
         put back to what ``base`` says, or left out when ``base`` has none: the clock is mirrored into
         ``config.simulation`` so run / pause and the time scale survive device edits and undo (sme-sim-common#17),
-        but it must not leak into the text on a re-render (sme-sim-common#30)."""
+        but it must not leak into the text on a re-render (sme-sim-common#30). A key whose config value differs
+        from the run-time value was set through the config on purpose and is written."""
         keys = self.__dict__.get("_clock_keys")
-        if not keys or not isinstance(data, dict) or not isinstance(data.get("simulation"), dict):
+        if not keys:
             return data
-        try:
-            old = yaml.safe_load(base) if base.strip() else None
-        except yaml.YAMLError:
-            old = None
-        old_sim = old.get("simulation") if isinstance(old, dict) else None
-        old_sim = old_sim if isinstance(old_sim, dict) else {}
-        sim = dict(data["simulation"])
-        for k in keys:
-            if k in old_sim:
-                sim[k] = old_sim[k]
-            else:
-                sim.pop(k, None)
-        data = dict(data)
-        if sim or "simulation" in (old if isinstance(old, dict) else {}):
-            data["simulation"] = sim
-        else:
-            del data["simulation"]
-        return data
+        return clock_as_written(data, base, {k: getattr(self, k) for k in keys})
+
+    def _forget_clock_keys(self, text: Optional[str]) -> None:
+        """Reset the record of :meth:`set_running` after the config was replaced (sme-sim-common#30): all of it when
+        ``text`` is a user-provided text (``PUT /api/config``, an import or undo restoring a text: its clock is the
+        file's), else the keys the new config sets to something other than the run-time value (a deliberate
+        structured change, written by :meth:`render_config_text`). Call before :meth:`_sync_simulation`."""
+        keys = self.__dict__.get("_clock_keys")
+        if not keys:
+            return
+        rendered = self.__dict__.pop("_rendered_text", None)
+        if text is not None and text != rendered:
+            keys.clear()
+            return
+        sim = getattr(self.config, "simulation", None)
+        for k in list(keys):
+            if sim is None or getattr(sim, k, None) != getattr(self, k):
+                keys.discard(k)
 
     def _install(self, state: Any) -> None:
         self.state = state
@@ -312,6 +345,7 @@ class BaseEngine(abc.ABC):
         """The config objects were changed in place: re-render ``config_text`` (:meth:`render_config_text`, layout
         of the current text kept) and broadcast a dirty change."""
         self.config_text = self.render_config_text(self.config)
+        self._forget_clock_keys(None)
         self._update_dirty()
 
     def save_config(self, path: Optional[Union[str, Path]] = None) -> Path:
@@ -349,6 +383,7 @@ class BaseEngine(abc.ABC):
                 raise
             self.config = config
             self.config_text = text if text is not None else self.render_config_text(config)
+            self._forget_clock_keys(text)
             self._sync_simulation()
         self.log_event("config", "configuration reloaded")
         self.publish({"type": "reload"})
