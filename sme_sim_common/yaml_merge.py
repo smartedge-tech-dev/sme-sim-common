@@ -35,6 +35,7 @@ import copy
 import datetime as _dt
 import json
 import logging
+import re
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import yaml
@@ -58,6 +59,11 @@ _MISSING = object()
 _KEEP = object()  # a node whose text is not edited
 _PLAIN_TYPES = (bool, int, float, str)
 _KEY_MARK = "__sme_sim_common_merge_key__"
+# text between the entries of a flow collection: blanks and comments, around one separating comma (#50)
+_FLOW_GAP = r"(?:[ \t\r\n]|#[^\n]*)*"
+_FLOW_GAP_RE = re.compile(_FLOW_GAP)
+_FLOW_SEP_RE = re.compile("(" + _FLOW_GAP + ")," + _FLOW_GAP)
+_FLOW_TAIL_RE = re.compile(_FLOW_GAP + "(?:," + _FLOW_GAP + ")?")
 
 
 class _Fallback(Exception):
@@ -654,6 +660,7 @@ class _Composer(yaml.SafeLoader):
         super().__init__(stream)
         self.alias_marks: Dict[Tuple[int, int], Tuple[int, int]] = {}
         self.anchor_marks: Dict[int, int] = {}  # id(anchored node) -> index of its ``&name``
+        self.key_alias_marks: Dict[Tuple[int, int], Tuple[int, int]] = {}  # (id(mapping), entry index) -> token
 
     def compose_node(self, parent: Optional[Node], index: Any) -> Node:  # type: ignore[override]
         event = self.peek_event()
@@ -662,6 +669,8 @@ class _Composer(yaml.SafeLoader):
             if parent is not None and index is not None:
                 ix = index if isinstance(index, int) else id(index)
                 self.alias_marks[(id(parent), ix)] = (event.start_mark.index, event.end_mark.index)
+            elif isinstance(parent, MappingNode):  # an alias as the key of entry ``len(parent.value)`` (#50)
+                self.key_alias_marks[(id(parent), len(parent.value))] = (event.start_mark.index, event.end_mark.index)
         elif getattr(event, "anchor", None):
             self.anchor_marks[id(node)] = event.start_mark.index
         return node
@@ -748,6 +757,7 @@ class _Merger:
         self.olds: Dict[int, Any] = {}
         self.alias_marks: Dict[Tuple[int, int], Tuple[int, int]] = {}
         self.anchor_marks: Dict[int, int] = {}
+        self.key_alias_marks: Dict[Tuple[int, int], Tuple[int, int]] = {}
         self.root: Optional[Node] = None
 
     # ---- driver
@@ -759,6 +769,7 @@ class _Merger:
         finally:
             loader.dispose()
         self.alias_marks, self.anchor_marks = loader.alias_marks, loader.anchor_marks
+        self.key_alias_marks = loader.key_alias_marks
         return self.root
 
     def run(self, old: dict, new: dict) -> str:
@@ -1058,22 +1069,7 @@ class _Merger:
 
         if isinstance(node, MappingNode) and isinstance(old, dict) and isinstance(new, dict) and new:
             if node.flow_style:
-                mp = self._map_pairs(node, old)
-                pairs = mp[0] if mp is not None else None
-                added = {key: val for key, val in new.items() if key not in old}
-                tail = self._inline(added)[1:-1] if added else ""
-                close = node.end_mark.index - 1
-                if (pairs is not None and set(old) <= set(new) and (not added or tail)
-                        and self.text[close:close + 1] == "}"):
-                    fctx = self._flow_ctx(node, ctx)
-                    for key, k, v in pairs:
-                        self._merge(v, old[key], new[key], _join(path, key), self._scalar_or(v, fctx, new), (node, k))
-                    if added:  # append before the closing brace: {a: 1} -> {a: 1, b: 2}
-                        j = close
-                        while j > node.start_mark.index + 1 and self.text[j - 1] in " \t":
-                            j -= 1
-                        self._edit(j, j, (", " if pairs else "") + tail)
-                else:
+                if not self._merge_flow(node, old, new, path, ctx):
                     self._flow_ctx(node, ctx)(new)
                 return
             if not self._merge_block_map(node, old, new, path):
@@ -1081,12 +1077,8 @@ class _Merger:
             return
         if isinstance(node, SequenceNode) and isinstance(old, list) and isinstance(new, list) and new:
             if node.flow_style:
-                fctx = self._flow_ctx(node, ctx)
-                if len(old) == len(new) == len(node.value) and _align(path, old, new, self.keys) == list(range(len(new))):
-                    for i, (it, o, n) in enumerate(zip(node.value, old, new)):
-                        self._merge(it, o, n, path + "[]", self._scalar_or(it, fctx, new), (node, i))
-                else:
-                    fctx(new)
+                if not self._merge_flow(node, old, new, path, ctx):
+                    self._flow_ctx(node, ctx)(new)
                 return
             if not self._merge_block_seq(node, old, new, path):
                 rewrite(new)
@@ -1105,12 +1097,198 @@ class _Merger:
             return
         rewrite(new)
 
-    @staticmethod
-    def _scalar_or(child: Node, fctx: Callable[[Any], None], whole: Any) -> Callable[[Any], None]:
-        """Inside a flow collection a child that cannot be edited alone makes the whole collection re-rendered."""
-        def replace(_value: Any) -> None:
-            fctx(whole)
+    def _flow_child_ctx(self, child: Node, fctx: Callable[[Any], None], whole: Any) -> Callable[[Any], None]:
+        """Inside a flow collection a child that cannot be edited in place is written out alone on one line, keeping
+        its anchor (#50); only when it needs several lines is the whole collection re-rendered."""
+        def replace(value: Any) -> None:
+            s = self._inline(value)
+            if s is None:
+                fctx(whole)
+                return
+            start, end = self._body(child), child.end_mark.index
+            if start == end and self.text[start - 1:start] not in ("", " ", "\t", "\n", "[", "{"):
+                s = " " + s
+            self._edit(start, end, s)
         return replace
+
+    def _flow_spans(self, node: Node) -> Optional[Tuple[List[Tuple[int, int]], List[int]]]:
+        """``(start, end)`` of every entry of a flow collection (``key: value`` or item, an alias as its ``*name``
+        token) and the index of the comma after every entry but the last; ``None`` when the text is not plain
+        ``{a: 1, b: 2}`` / ``[a, b]`` syntax (e.g. explicit ``? key`` entries, an alias as a key)."""
+        op, close = self._body(node), node.end_mark.index - 1
+        brackets = "{}" if isinstance(node, MappingNode) else "[]"
+        if self.text[op:op + 1] != brackets[0] or self.text[close:close + 1] != brackets[1]:
+            return None
+        spans: List[Tuple[int, int]] = []
+        if isinstance(node, MappingNode):
+            for t, (k, v) in enumerate(node.value):
+                km, vm = self.key_alias_marks.get((id(node), t)), self._alias_marks(node, k)
+                s, ke = km or (k.start_mark.index, k.end_mark.index)
+                j = s  # an explicit key (``? key : value``) starts at its ``?``
+                while j > op + 1 and self.text[j - 1] in " \t\r\n":
+                    j -= 1
+                if j < s and self.text[j - 1:j] == "?":
+                    s = j - 1
+                spans.append((s, max(ke, vm[1] if vm else v.end_mark.index)))
+        else:
+            for i, it in enumerate(node.value):
+                spans.append(self._alias_marks(node, i) or (it.start_mark.index, it.end_mark.index))
+        commas: List[int] = []
+        prev = op + 1
+        for t, (s, e) in enumerate(spans):
+            if not prev <= s <= e:
+                return None
+            if t == 0:
+                if _FLOW_GAP_RE.fullmatch(self.text, prev, s) is None:
+                    return None
+            else:
+                m = _FLOW_SEP_RE.fullmatch(self.text, prev, s)
+                if m is None:
+                    return None
+                commas.append(m.end(1))
+            prev = e
+        if _FLOW_TAIL_RE.fullmatch(self.text, prev, close) is None:
+            return None
+        return spans, commas
+
+    def _merge_flow(self, node: Node, old: Any, new: Any, path: str, ctx: Optional[Callable[[Any], None]]) -> bool:
+        """Edit a flow collection entry by entry (sme-sim-common#50): a removed entry is cut with one comma (and its
+        own comment lines), a new one is written on one line next to its neighbour, a reordered list item is moved,
+        the other entries are merged in place; the brackets, spacing, comments and anchor stay. Mapping keys keep
+        their order, new keys follow (as in a block mapping). ``False`` (nothing edited) when the collection must be
+        re-rendered as a whole."""
+        sp = self._flow_spans(node)
+        if sp is None or not node.value:
+            return False
+        spans, commas = sp
+        n = len(spans)
+        fctx = self._flow_ctx(node, ctx)
+        texts: Dict[int, str] = {}
+        if isinstance(node, MappingNode):
+            mp = self._map_pairs(node, old, merge=True)
+            if mp is None:
+                return False
+            entries = {t: e for t, e in zip((t for t, (k, _v) in enumerate(node.value)
+                                             if k.tag != "tag:yaml.org,2002:merge"), mp[0])}
+            explicit = {key for key, _k, _v in mp[0]}
+            inherit: dict = {}
+            write_source: Optional[Callable[[], None]] = None
+            if mp[1] is not None:  # a merge entry (<<: *base) stays where it is, like in a block mapping
+                src = self._merge_source(node, mp[1][0], mp[1][1], new, explicit)
+                if src is None:
+                    return False
+                inherit, write_source = src
+            pairs: List[Optional[int]] = [t for t in range(n) if t not in entries or entries[t][0] in new]
+            for key in new:
+                if key not in explicit and not (key in inherit and _eq(inherit[key], new[key])):
+                    s = self._inline({key: new[key]})
+                    if s is None:
+                        return False
+                    texts[len(pairs)] = s[1:-1]
+                    pairs.append(None)
+
+            def merge_item(i: int, j: int) -> None:
+                if i not in entries:
+                    if write_source is not None:
+                        write_source()
+                    return
+                key, k, v = entries[i]
+                self._merge(v, old[key], new[key], _join(path, key), self._flow_child_ctx(v, fctx, new), (node, k))
+            stay = {i for i in pairs if i is not None}
+        else:
+            if len(node.value) != len(old):
+                return False
+            pairs = _align(path, old, new, self.keys, loose=True)
+            for j, i in enumerate(pairs):
+                if i is None:
+                    s = self._inline(new[j])
+                    if s is None:
+                        return False
+                    texts[j] = s
+
+            def merge_item(i: int, j: int) -> None:
+                self._merge(node.value[i], old[i], new[j], path + "[]", self._flow_child_ctx(node.value[i], fctx, new),
+                            (node, i))
+            stay = set(_lis([i for i in pairs if i is not None]))
+        moved = {i for i in pairs if i is not None and i not in stay}
+
+        # cut every run of removed / moved entries with the comma that separates it from the rest
+        runs: List[List[int]] = []
+        for i in range(n):
+            if i not in stay:
+                if runs and runs[-1][-1] == i - 1:
+                    runs[-1].append(i)
+                else:
+                    runs.append([i])
+        for run in runs:
+            a, b = run[0], run[-1]
+            s_a, e_b = spans[a][0], spans[b][1]
+            cuts: List[Tuple[int, int]] = []
+            if b + 1 < n:  # up to the next entry: "a, b, c" -> "a, c"
+                lo, hi = s_a, spans[b + 1][0]
+                if self._owns_line(lo) and self._owns_line(hi):  # one entry per line: whole lines with comments
+                    lo = self.starts[self._lead_start(self._line(lo), self._col(lo))]
+                    hi = self.starts[self._line(hi)]
+                cuts.append((lo, hi))
+            elif a > 0:  # the last entries, from the comma before them: "a, b, c" -> "a, b"
+                c = commas[a - 1]
+                if self._line(c) == self._line(s_a):
+                    cuts.append((c, e_b))
+                else:  # the comment after that comma stays with the entry before it
+                    cuts.append((c, c + 1))
+                    lo, hi = s_a, e_b
+                    if self._owns_line(s_a):
+                        lo = self.starts[self._lead_start(self._line(s_a), self._col(s_a))]
+                        eol = self.text.find("\n", e_b)
+                        if eol >= 0 and self.text[e_b:eol].strip() == "":
+                            hi = eol + 1
+                    cuts.append((lo, hi))
+            else:  # every entry goes; the new ones are written in their place
+                cuts.append((s_a, e_b))
+            for lo, hi in cuts:
+                self._edit(lo, hi, "", keep=True)
+            for i in run:
+                if i not in moved:
+                    for nid, at in self.anchor_marks.items():
+                        if spans[i][0] <= at < spans[i][1]:
+                            self.lost.add(nid)
+
+        def sep(i: int) -> str:
+            s = spans[i][0]
+            return ",\n" + " " * self._col(s) if self._owns_line(s) else ", "
+
+        first = min(stay) if stay else None
+        at: Optional[int] = None
+        last: Optional[int] = None
+        # in the order of the new text, so that an anchor is defined before the aliases that follow it
+        for j, i in enumerate(pairs):
+            if i is not None and i in stay:
+                merge_item(i, j)
+                at, last = spans[i][1], i
+                continue
+            if i is not None:
+                t = self._sub_text(lambda: merge_item(i, j), *spans[i])  # noqa: B023 - called right away
+            else:
+                t = texts[j]
+            if at is not None:
+                self._edit(at, at, (sep(last) if last is not None else ", ") + t)
+            elif first is not None:
+                self._edit(spans[first][0], spans[first][0], t + sep(first))
+            else:
+                at = spans[0][0]
+                self._edit(at, at, t)
+        return True
+
+    def _sub_text(self, merge: Callable[[], None], lo: int, hi: int) -> str:
+        """``text[lo:hi]`` with the edits ``merge`` makes, which must all fall inside it, applied to it (the text
+        is inserted elsewhere: a moved list item)."""
+        n0 = len(self.edits)
+        merge()
+        sub = self.edits[n0:]
+        del self.edits[n0:]
+        if any(not (lo <= start <= end <= hi) for start, _k, _s, end, _t in sub):
+            raise _Fallback()
+        return _splice(self.text[lo:hi], sub, lo)
 
     def _map_pairs(self, node: MappingNode, old: dict, merge: bool = False
                    ) -> Optional[Tuple[List[Tuple[Any, Node, Node]], Optional[Tuple[Node, Node]]]]:
@@ -1274,10 +1452,5 @@ class _Merger:
         """Text ``text[lo:hi]`` of block list item ``i`` with its comment lines, merged from ``old`` to ``new``, to
         be inserted elsewhere in the same list: the item is merged like any other (an alias item stays ``*name``
         or is written out) and its edits are applied to the moved text instead of the text in place."""
-        n0 = len(self.edits)
-        self._merge(seq.value[i], old, new, path, self._item_ctx(seq, i), (seq, i))
-        sub = self.edits[n0:]
-        del self.edits[n0:]
-        if any(not (lo <= start <= end <= hi) for start, _k, _s, end, _t in sub):
-            raise _Fallback()
-        return _splice(self.text[lo:hi], sub, lo)
+        return self._sub_text(lambda: self._merge(seq.value[i], old, new, path, self._item_ctx(seq, i), (seq, i)),
+                              lo, hi)
