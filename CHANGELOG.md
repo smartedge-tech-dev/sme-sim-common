@@ -60,7 +60,10 @@ Products now pin the exact common version (`==X.Y.Z`; release candidates first, 
 - Non-UTF-8 bodies of `PUT /api/config` / `PUT /api/devices/{device}/config` are 400 naming the line (#38).
 - Located errors (#39): whole-config errors of a device config PUT, import apply failures (`error_details` with
   the file name, path / line, and row / column from the product), `validate` file errors (directory, missing,
-  non-UTF-8), duplicate keys and a non-mapping top level (`ConfigTextError`, names the actual type).
+  non-UTF-8), duplicate keys and a non-mapping top level (`ConfigTextError`, names the actual type). Errors of
+  `PUT /api/config`, `validate` and import are sorted by line (no line last; Excel errors stay in row order), and a
+  leading `<owner>: ` is dropped when the path or the Excel row already names that owner
+  (`devices[zz]: unknown template`).
 - `read_sheet` skips the help row only when every cell except the first equals that column's help text (dynamic
   columns included); the first cell no longer matters, so a cleared / rewritten first cell no longer imports the
   help row as data (#41).
