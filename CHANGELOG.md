@@ -6,6 +6,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+Major version: products' released versions depend on `sme-sim-common<2`, so they never pick up this release.
+Products now pin the exact common version (`==X.Y.Z`; release candidates first, `==X.Y.ZrcN`).
+
+### Breaking
+- `POST /api/simulation`: `running` must be a JSON boolean and `time_scale` a JSON number (`"false"`, `0`, `1`,
+  `"5"` are 400) (#38).
+- A key given twice in YAML or JSON is an error with its line (HTTP 400, `load_file` / `validate`); merge-key
+  (`<<`) overrides are still allowed (#39).
+- `PUT /api/config` with an empty, blank or comment-only text is 400 and the config is kept (#38).
+- An import whose extension is neither `.xlsx` nor a registered import hook is 400 "unsupported file type" (#38).
+- Behavior PUT rejects unknown parameters, non-finite numbers, `sine.period <= 0` and `min > max` with 400 (#37).
+- A `.json` config text that has no JSON form (non-string keys, NaN, infinity) is refused with 400 / `ValueError`
+  instead of being written as YAML (#29).
+
 ### Added
 - `merge_yaml_text(..., donor=text)` and `BaseEngine.render_config_text(..., donor=text)`: a list item that is
   inserted and equals an item of a block list of the older `donor` text is copied from there as written, with its
@@ -21,6 +35,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   edits the device is re-inserted at its old position from its old lines (`donor`), and the other edits are kept.
   A product that overrides `render_config_text` without a `donor` parameter keeps working (it is only passed when
   accepted); its re-inserted device is then dumped as before.
+- A `.json` config file stays JSON (#29): `merge_yaml_text` re-serializes a JSON base as JSON (key order, indent,
+  `\uXXXX` escaping, final newline of the base); YAML put, imported or reloaded for a `.json` config is converted
+  to JSON when accepted; `write_config_text` converts or refuses for a `.json` path.
+- Run / pause and `time_scale` set from the UI no longer reach the config file (#30): re-rendered text keeps the
+  `simulation` block as written, the run-time record is reset by user texts and deliberate config changes (also
+  in `regen_text`'s merge fallback), and an import's own clock values are written. Pause and scale still survive
+  device edits and undo (#17). A `dump_config` returning a `str` owns the whole text, clock included.
+- A comment- or formatting-only `PUT /api/config` no longer drops the saved text; putting the original text back
+  clears the unsaved-changes flag (#31).
+- `merge_yaml_text` writes back a change of type alone (`1` → `1.0` / `true`, at any depth); change detection and
+  the round-trip check compare types (#32).
+- `merge_yaml_text` keeps comments when a list item is removed (also from scalar lists), when a list is reordered
+  (items move with their comment lines), and when an item's identity key changes (paired with the old item by
+  position or by similarity, also next to inserts / removes); duplicated identity keys and identical items keep
+  their own text; self-referencing anchors no longer recurse endlessly (#33).
+- The `?token=` redirect re-encodes its target from the raw request path: non-ASCII paths no longer give 500,
+  `%3F` / `%20` no longer change or break the target (#34).
+- Expression evaluation is bounded (#36): integer results ≤ 10000 bits, str / list / tuple ≤ 10000 items,
+  expressions ≤ 4096 characters; `**`, `*`, `+`, `%`, `sum`, `round` are guarded. Constant cases such as
+  `9**9**9` are 400 at validation; run-time cases such as `t**t**t` raise `ExpressionError` at once instead of
+  hanging the process.
+- Behavior PUT validates the whole spec before applying anything; a 500 can no longer leave a change applied (#37).
+- Non-UTF-8 bodies of `PUT /api/config` / `PUT /api/devices/{device}/config` are 400 naming the line (#38).
+- Located errors (#39): whole-config errors of a device config PUT, import apply failures (`error_details` with
+  the file name, path / line, and row / column from the product), `validate` file errors (directory, missing,
+  non-UTF-8), duplicate keys and a non-mapping top level (`ConfigTextError`, names the actual type).
+- `read_sheet` skips the help row only when every cell except the first equals that column's help text (dynamic
+  columns included); the first cell no longer matters, so a cleared / rewritten first cell no longer imports the
+  help row as data (#41).
 
 ## [1.5.1] - 2026-12-02
 
