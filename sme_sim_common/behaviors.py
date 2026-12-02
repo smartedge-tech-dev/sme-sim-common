@@ -187,6 +187,8 @@ def compile_expr(src: str) -> Callable[[Dict[str, Any]], Any]:
             raise ExpressionError(f"dunder names not allowed in {src!r}")
         if isinstance(node, ast.Call) and not isinstance(node.func, ast.Name):
             raise ExpressionError(f"only plain function calls allowed in {src!r}")
+        if isinstance(node, ast.Constant) and isinstance(node.value, float) and not math.isfinite(node.value):
+            raise ExpressionError(f"non-finite number in {src!r}")
     # A function used as a value (``pv > 3``) or a value called (``t(1)``) would only fail on every tick.
     called = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
     for node in ast.walk(tree):
@@ -546,6 +548,7 @@ def make_behavior(spec: Optional[Dict[str, Any]], base_dir: Optional[Path] = Non
     cls = BEHAVIORS.get(kind)
     if cls is None:
         raise ValueError(f"unknown behavior type: {kind!r} (known: {', '.join(BEHAVIORS)})")
+    check_behavior_values(spec)
     try:
         if cls is Replay:
             return Replay(spec, base_dir, discrete, coerce)
@@ -596,13 +599,67 @@ def _is_number(v: Any) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
+def _non_finite(value: Any, where: str) -> List[str]:
+    """Messages for every non-finite float (``inf`` / ``-inf`` / ``nan``) in ``value``, nested values included."""
+    out: List[str] = []
+    stack = [value]
+    while stack:
+        v = stack.pop()
+        if isinstance(v, float) and not math.isfinite(v):
+            out.append(f"{where} must not contain a non-finite number, got {v!r}")
+        elif isinstance(v, dict):
+            stack.extend(v.keys())
+            stack.extend(v.values())
+        elif isinstance(v, (list, tuple, set)):
+            stack.extend(v)
+    return out
+
+
+def _relation_errors(kind: str, nums: Dict[str, float]) -> List[str]:
+    """Checks that involve a parameter's sign or two parameters (values already parsed, defaults filled in)."""
+    errors: List[str] = []
+    if kind == "sine" and "period" in nums and nums["period"] <= 0:
+        errors.append(f"sine: 'period' must be > 0, got {nums['period']:g}")
+    if kind in ("random", "random_walk") and "min" in nums and "max" in nums and nums["min"] > nums["max"]:
+        errors.append(f"{kind}: 'min' ({nums['min']:g}) must be <= 'max' ({nums['max']:g})")
+    return errors
+
+
+def check_behavior_values(spec: Dict[str, Any]) -> None:
+    """Value checks :func:`make_behavior` runs on every spec (also one read from a config file, which may not have
+    gone through :func:`validate_behavior`): no non-finite number anywhere, ``sine.period`` > 0 and
+    ``random`` / ``random_walk`` ``min`` <= ``max``. Raises ``ValueError`` listing every problem."""
+    kind = str(spec.get("type"))
+    errors = _non_finite(spec, kind)
+    nums: Dict[str, float] = {}
+    for s in BEHAVIOR_SCHEMA:
+        if s["type"] != kind:
+            continue
+        for p in s["params"]:
+            if p["kind"] != "number":
+                continue
+            v = spec.get(p["name"], p["default"])
+            try:
+                if v is not None and not isinstance(v, bool):
+                    nums[p["name"]] = float(v)
+            except (TypeError, ValueError, OverflowError):
+                errors.append(f"{kind}: {p['name']!r} must be a finite number, got {v!r}")
+    errors += _relation_errors(kind, {k: x for k, x in nums.items() if math.isfinite(x)})
+    if errors:
+        err = ValueError("; ".join(errors))
+        err.errors = errors  # type: ignore[attr-defined]
+        raise err
+
+
 def validate_behavior(spec: Any, schema: Optional[List[Dict[str, Any]]] = None) -> Optional[Dict[str, Any]]:
     """Check a behavior spec against ``schema`` (default :data:`BEHAVIOR_SCHEMA`); returns the spec, or ``None``
     for no behavior (``None`` / ``{}`` / type ``none`` / ``static``).
 
     Checks the type, required parameters, the kind of every known parameter (numeric strings count as numbers,
-    expression strings are compiled), ``min`` / ``max`` and ``choices``. Keys the schema does not know are kept
-    (the behavior ignores them). Raises ``ValueError`` listing every problem (``.errors``: the list).
+    expression strings are compiled), ``min`` / ``max`` and ``choices``, the relations between parameters
+    (``sine.period`` > 0, ``random`` / ``random_walk`` ``min`` <= ``max``, see :func:`check_behavior_values`),
+    and rejects keys the schema does not know and non-finite numbers (``inf`` / ``nan``) anywhere in the spec.
+    Raises ``ValueError`` listing every problem (``.errors``: the list); nothing is applied by this function.
     """
     if spec is None or spec == {}:
         return None
@@ -615,25 +672,41 @@ def validate_behavior(spec: Any, schema: Optional[List[Dict[str, Any]]] = None) 
     if kind not in types:
         raise ValueError(f"unknown behavior type: {kind!r} (known: {', '.join(types)})")
     errors: List[str] = []
+    pkinds = {p["name"]: p["kind"] for p in types[kind]["params"]}
+    for key, v in spec.items():
+        if key != "type" and key not in pkinds:
+            errors.append(f"{kind}: unknown parameter {key!r} (known: {', '.join(pkinds) or 'none'})")
+        if pkinds.get(key) not in ("number", "expr"):  # those two check their own value below
+            errors += _non_finite(v, f"{kind}: {key!r}")
+    nums: Dict[str, float] = {}
     for p in types[kind]["params"]:
         name, v = p["name"], spec.get(p["name"])
         if v is None or (isinstance(v, str) and not v.strip() and p["kind"] != "text"):
             if p.get("required"):
                 errors.append(f"{kind}: {name!r} is required")
+            elif p["kind"] == "number" and _is_number(p.get("default")):
+                nums[name] = float(p["default"])
             continue
         k = p["kind"]
         num: Optional[float] = None
         if k == "number":
             try:
                 num = float(v) if not isinstance(v, bool) else None
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 num = None
             if num is None or not math.isfinite(num):
-                errors.append(f"{kind}: {name!r} must be a number, got {v!r}")
+                errors.append(f"{kind}: {name!r} must be a finite number, got {v!r}")
                 continue
+            nums[name] = num
         elif k == "expr":
             if _is_number(v):
-                num = float(v)
+                try:
+                    num = float(v)
+                except OverflowError:
+                    num = math.inf
+                if not math.isfinite(num):
+                    errors.append(f"{kind}: {name!r} must be a finite number or an expression, got {v!r}")
+                    continue
             elif isinstance(v, str):
                 try:
                     compile_expr(v)
@@ -660,6 +733,7 @@ def validate_behavior(spec: Any, schema: Optional[List[Dict[str, Any]]] = None) 
             errors.append(f"{kind}: {name!r} must be >= {p['min']}, got {v!r}")
         if num is not None and p.get("max") is not None and num > p["max"]:
             errors.append(f"{kind}: {name!r} must be <= {p['max']}, got {v!r}")
+    errors += _relation_errors(str(kind), nums)
     if errors:
         err = ValueError("; ".join(errors))
         err.errors = errors  # type: ignore[attr-defined]

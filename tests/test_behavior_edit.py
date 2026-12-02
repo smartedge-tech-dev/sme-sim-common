@@ -53,7 +53,9 @@ def test_schema_defaults_build_and_required_params_are_needed(tmp_path):
 def test_validate_behavior():
     for none in (None, {}, {"type": "none"}, {"type": "static"}):
         assert validate_behavior(none) is None
-    assert validate_behavior({"type": "sine", "min": "5", "extra": 1}) == {"type": "sine", "min": "5", "extra": 1}
+    assert validate_behavior({"type": "sine", "min": "5"}) == {"type": "sine", "min": "5"}
+    with pytest.raises(ValueError, match="unknown parameter 'extra'"):  # #37: unknown keys are rejected
+        validate_behavior({"type": "sine", "min": "5", "extra": 1})
     with pytest.raises(ValueError, match="unknown behavior type"):
         validate_behavior({"type": "nope"})
     with pytest.raises(ValueError) as e:

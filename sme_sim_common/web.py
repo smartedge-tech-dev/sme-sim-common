@@ -947,6 +947,12 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                     res = await _call(behavior_validate_hook, engine, key, point, spec)
                     if res is not None:
                         spec = res
+                # Everything is checked before the apply hook runs: a spec the response cannot carry (inf / nan
+                # from a validate hook's replacement) must not be applied and then answered with a 500.
+                try:
+                    json.dumps(spec, allow_nan=False)
+                except (TypeError, ValueError) as e:
+                    raise ValueError(f"behavior is not JSON-serializable: {e}") from None
                 out = await _call(behavior_apply_hook, engine, key, point, spec)
             except HTTPException:
                 raise
@@ -957,7 +963,10 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             resp = {"ok": True, "behavior": spec}
             if isinstance(out, dict):
                 resp.update(out)
-            return JSONResponse(resp)
+            try:
+                return JSONResponse(resp)
+            except (TypeError, ValueError):  # the behavior is applied: never answer that with a 500
+                return JSONResponse({"ok": True, "behavior": spec})
 
         routes.append(Route("/api/devices/{device}/points/{point}/behavior", behavior_put, methods=["PUT"]))
 
