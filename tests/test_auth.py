@@ -9,7 +9,7 @@ from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from sme_sim_common import cli
-from sme_sim_common.auth import TokenAuthMiddleware, TokenMaskFilter, mask_token
+from sme_sim_common.auth import LOGIN_STRINGS, TokenAuthMiddleware, TokenMaskFilter, login_lang, mask_token
 
 TOKEN = "s3cret;tok en"
 COOKIE = "sme_sim_token_80"  # TestClient's server is ("testserver", 80)
@@ -152,3 +152,22 @@ def test_access_log_mask():
                             ("127.0.0.1:1", "GET", "/?token=abc", "1.1", 302), None)
     TokenMaskFilter().filter(rec)
     assert "abc" not in rec.getMessage() and "token=***" in rec.getMessage()
+
+
+@pytest.mark.parametrize("header, want", [
+    ("", "en"), ("fr-FR,fr;q=0.9", "en"), ("ja,en-US;q=0.9", "ja"), ("zh-CN,zh;q=0.9,en;q=0.8", "zh"),
+    ("en;q=0.5, ja;q=0.8", "ja"), ("zh-TW;q=0, en", "en"), ("de, zh-Hans;q=0.3", "zh"), ("ja;q=bad, zh", "zh"),
+])
+def test_login_lang(header, want):
+    assert login_lang(header) == want
+
+
+def test_login_page_localized(client):
+    assert LOGIN_STRINGS["en"].keys() == LOGIN_STRINGS["ja"].keys() == LOGIN_STRINGS["zh"].keys()
+    r = client.get("/", headers={"Accept": "text/html", "Accept-Language": "ja,en;q=0.8"})
+    assert r.status_code == 401 and '<html lang="ja">' in r.text and LOGIN_STRINGS["ja"]["title"] in r.text
+    assert 'name="token"' in r.text and "Token required" not in r.text
+    r = client.get("/?token=wrong", headers={"Accept": "text/html", "Accept-Language": "zh-CN"})
+    assert r.status_code == 401 and '<html lang="zh-CN">' in r.text and LOGIN_STRINGS["zh"]["invalid"] in r.text
+    r = client.get("/", headers={"Accept": "text/html"})
+    assert '<html lang="en">' in r.text and "Token required" in r.text

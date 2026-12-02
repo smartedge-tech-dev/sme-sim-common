@@ -1,5 +1,6 @@
 """Event log filter + CSV (1.4 E): event history in /api/state + /ws, Shell.logFilter / Shell.downloadCsv."""
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -67,7 +68,7 @@ def test_shell_contract():
 
 @pytest.mark.skipif(not shutil.which("node"), reason="node not installed")
 def test_csv_format_in_node():
-    src = JS[JS.index("  const FORMULA_PREFIXES"):JS.index("  function stamp()")]
+    src = JS[JS.index("  const FORMULA_PREFIXES"):JS.index("  // File name time stamp")]
     script = ("const global = {}; const doc = null; const h = null;\n" + src +
               "\nprocess.stdout.write(JSON.stringify([downloadCsv('x', ['a', 'b'], "
               "[['=1+1', 'ok'], ['a,b', 'say \"hi\"'], [-5, '\\uff20x'], [null, 'l1\\nl2']]),"
@@ -76,3 +77,12 @@ def test_csv_format_in_node():
                                     encoding="utf-8").stdout)
     assert out[0] == ('﻿a,b\r\n\'=1+1,ok\r\n"a,b","say ""hi"""\r\n-5,\'＠x\r\n,"l1\nl2"\r\n')
     assert out[1:] == ["info", "io", ""]
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="node not installed")
+def test_export_stamp_is_local_time_in_node():
+    src = JS[JS.index("  // File name time stamp"):JS.index("  function logFilter")]
+    script = src + "\nprocess.stdout.write(stamp(new Date(Date.UTC(2026, 0, 2, 2, 43, 28))));"
+    out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True, encoding="utf-8",
+                         env={**os.environ, "TZ": "Asia/Tokyo"}).stdout
+    assert out == "20260102114328"  # 02:43:28 UTC is 11:43:28 in Tokyo

@@ -235,7 +235,8 @@ docker run -p 8090:8090 -e SME_SIM_TOKEN=change-me <image>
 - Scripts / MCP clients send `Authorization: Bearer <token>`.
 - A browser opens `http://host:port/?token=<token>` once: the token is checked, stored in an HttpOnly,
   SameSite=Strict cookie (`sme_sim_token_<port>`) and the browser is redirected to the same URL without it.
-  Without the cookie a browser gets a small token form; other clients get `401` (`{"detail", "error"}`).
+  Without the cookie a browser gets a small token form (en / ja / zh by `Accept-Language`);
+  other clients get `401` (`{"detail", "error"}`).
   The auto-opened browser URL already carries `?token=`.
 - WebSocket: no / wrong token, or an `Origin` that is not the same host, closes with `1008` (the Origin check only
   applies when a token is set).

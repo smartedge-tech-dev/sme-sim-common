@@ -9,7 +9,8 @@ app some other way can wrap it itself::
 Accepted credentials: ``Authorization: Bearer <token>``, or the cookie set after a browser first opens
 ``/?token=<token>`` (validated, ``Set-Cookie`` HttpOnly / SameSite=Strict / Path=/, then a 302 to the same URL
 without ``token``). ``GET /healthz`` stays open. HTTP failures are 401 (common JSON error shape; a browser
-``GET`` asking for HTML gets a minimal token form instead); WebSocket failures close with 1008. With a token set,
+``GET`` asking for HTML gets a minimal token form instead, in en / ja / zh by
+``Accept-Language``); WebSocket failures close with 1008. With a token set,
 a WebSocket handshake whose ``Origin`` is not the same host as ``Host`` is refused (1008) too.
 """
 
@@ -70,17 +71,59 @@ def _headers(scope) -> dict:
 
 
 _LOGIN_PAGE = """<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Token required</title>
+<html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title}</title>
 <style>body{{font-family:system-ui,sans-serif;max-width:24rem;margin:15vh auto;padding:0 1rem;color:#222}}
 input,button{{font:inherit;padding:.4rem .6rem}}input{{width:100%;box-sizing:border-box;margin:.5rem 0}}
 .err{{color:#b00020}}</style></head>
-<body><h1>Token required</h1>
-<p>This simulator was started with an access token (<code>--token</code> / <code>SME_SIM_TOKEN</code>).</p>
-{error}<form method="get" action="{action}"><label for="token">Token</label>
+<body><h1>{title}</h1>
+<p>{intro}</p>
+{error}<form method="get" action="{action}"><label for="token">{label}</label>
 <input id="token" name="token" type="password" autocomplete="current-password" autofocus required>
-<button type="submit">Open</button></form></body></html>
+<button type="submit">{submit}</button></form></body></html>
 """
+
+# Token form strings, chosen by Accept-Language (same languages as the web shell: en / ja / zh).
+LOGIN_STRINGS = {
+    "en": {"title": "Token required",
+           "intro": "This simulator was started with an access token (<code>--token</code> / <code>SME_SIM_TOKEN</code>).",
+           "label": "Token", "submit": "Open", "invalid": "Invalid token."},
+    "ja": {"title": "トークンが必要です",
+           "intro": "このシミュレーターはアクセストークン付きで起動されています（<code>--token</code> / <code>SME_SIM_TOKEN</code>）。",
+           "label": "トークン", "submit": "開く", "invalid": "トークンが正しくありません。"},
+    "zh": {"title": "需要访问令牌",
+           "intro": "此模拟器启动时设置了访问令牌（<code>--token</code> / <code>SME_SIM_TOKEN</code>）。",
+           "label": "令牌", "submit": "打开", "invalid": "令牌无效。"},
+}
+_HTML_LANG = {"en": "en", "ja": "ja", "zh": "zh-CN"}
+
+
+def login_lang(accept_language: str) -> str:
+    """Pick ``en`` / ``ja`` / ``zh`` from an ``Accept-Language`` header (highest q first, ``en`` by default)."""
+    ranked: List[Tuple[float, int, str]] = []
+    for i, part in enumerate((accept_language or "").split(",")):
+        tag, _, params = part.strip().partition(";")
+        q = 1.0
+        for param in params.split(";"):
+            k, _, v = param.strip().partition("=")
+            if k.strip().lower() == "q":
+                try:
+                    q = float(v)
+                except ValueError:
+                    q = 0.0
+        primary = tag.strip().lower().split("-")[0]
+        if primary in LOGIN_STRINGS and q > 0:
+            ranked.append((-q, i, primary))
+    return min(ranked)[2] if ranked else "en"
+
+
+def login_page(accept_language: str, action: str, invalid: bool = False) -> str:
+    """The 401 token form in the language picked by :func:`login_lang`."""
+    lang = login_lang(accept_language)
+    s = LOGIN_STRINGS[lang]
+    error = f'<p class="err">{s["invalid"]}</p>\n' if invalid else ""
+    return _LOGIN_PAGE.format(lang=_HTML_LANG[lang], title=s["title"], intro=s["intro"], label=s["label"],
+                              submit=s["submit"], error=error, action=html.escape(action or "/", quote=True))
 
 
 class TokenAuthMiddleware:
@@ -175,8 +218,7 @@ class TokenAuthMiddleware:
             await self.app(scope, receive, send)
             return
         if method == "GET" and "text/html" in headers.get("accept", ""):
-            error = '<p class="err">Invalid token.</p>\n' if bad_query else ""
-            body = _LOGIN_PAGE.format(error=error, action=html.escape(path or "/", quote=True)).encode("utf-8")
+            body = login_page(headers.get("accept-language", ""), path, bad_query).encode("utf-8")
             await self._send(send, 401, body, "text/html; charset=utf-8", [(b"cache-control", b"no-store")])
             return
         from .web import bad, error_response
