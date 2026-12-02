@@ -156,7 +156,10 @@ def merge_yaml_text(base_text: Optional[str], new_data: Any, keys: Optional[Iden
 
     ``donor``: an older text of the same config (e.g. from before a device was deleted). A list item that is
     inserted and equals an item of a block list of ``donor`` is copied from there as written, with its comment
-    lines, instead of being dumped (undo of a delete, sme-sim-common#28). Unusable donors are ignored.
+    lines, instead of being dumped (undo of a delete, sme-sim-common#28). With ``normalize``, an item of the data
+    that is not in ``base_text`` matches a ``donor`` item at the same list path when their normalized values are
+    equal (``8`` written, ``8.0`` after a coercing model, a default filled in): the donor's raw item is used, so it
+    is copied as written too (sme-sim-common#52). Unusable donors are ignored.
 
     Guarantee: ``yaml.safe_load(result) == new_data``, compared type-aware (``1`` / ``1.0`` / ``True`` differ; after
     mask resolution; with ``normalize``, the written data is the blend described above, which normalizes like
@@ -201,6 +204,8 @@ def merge_yaml_text(base_text: Optional[str], new_data: Any, keys: Optional[Iden
         else:
             blended = _blend(old, eff, on, nn, "", ks)
             eff = {} if blended is _MISSING else blended
+            if donor:
+                eff = _donor_blend(old, eff, donor, normalize)
 
     if json_base:  # #29: a JSON file stays JSON
         if old == eff:
@@ -234,6 +239,68 @@ def merge_yaml_text(base_text: Optional[str], new_data: Any, keys: Optional[Iden
     if crlf:
         out = out.replace("\n", "\r\n")
     return ("﻿" if bom else "") + out
+
+
+def _donor_blend(old: Any, eff: Any, donor: str, normalize: Callable[[Any], Any]) -> Any:
+    """``eff`` with each list item that is not in ``old`` (raw) replaced by the raw item of ``donor`` at the same list
+    path whose ``normalize``-d value is the same (sme-sim-common#52). The structures are paired key by key and
+    index by index (a key renamed or a list resized by ``normalize`` is skipped). The result must normalize like
+    ``eff``, else ``eff`` is returned unchanged; so is it when ``donor`` or ``normalize`` fails."""
+    text = donor.lstrip("\ufeff")
+    try:
+        dd = json.loads(text) if _is_json(text) else yaml.safe_load(text)
+        if not isinstance(dd, dict) or not isinstance(eff, dict):
+            return eff
+        dn, en = normalize(copy.deepcopy(dd)), normalize(copy.deepcopy(eff))
+    except Exception:  # noqa: BLE001 - unusable donor / data: no donor items
+        return eff
+
+    def walk(raw: Any, norm: Any, path: str, visit: Callable[[str, list, list], None]) -> None:
+        if isinstance(raw, dict) and isinstance(norm, dict):
+            for k, v in raw.items():
+                if k in norm:
+                    walk(v, norm[k], _join(path, k), visit)
+        elif isinstance(raw, list) and isinstance(norm, list) and len(raw) == len(norm):
+            visit(path + "[]", raw, norm)
+            for r, n in zip(raw, norm):
+                walk(r, n, path + "[]", visit)
+
+    pool: Dict[str, List[Tuple[Any, Any]]] = {}
+    walk(dd, dn, "", lambda p, raw, norm: pool.setdefault(p, []).extend(
+        (r, n) for r, n in zip(raw, norm) if isinstance(r, (dict, list))))
+    known: Dict[str, List[Any]] = {}
+
+    def collect(v: Any, path: str) -> None:
+        if isinstance(v, dict):
+            for k, x in v.items():
+                collect(x, _join(path, k))
+        elif isinstance(v, list):
+            known.setdefault(path + "[]", []).extend(v)
+            for x in v:
+                collect(x, path + "[]")
+
+    collect(old if old is not _MISSING else None, "")
+    out = copy.deepcopy(eff)
+    swapped = []
+
+    def swap(path: str, raw: list, norm: list) -> None:
+        for j, (r, n) in enumerate(zip(raw, norm)):
+            if not isinstance(r, (dict, list)) or any(_eq(r, o) for o in known.get(path, ())):
+                continue
+            hit = next((d for d, dnorm in pool.get(path, ()) if _eq(dnorm, n)), _MISSING)
+            if hit is not _MISSING and not _eq(hit, r):
+                raw[j] = copy.deepcopy(hit)
+                swapped.append(path)
+
+    if not pool:
+        return eff
+    walk(out, en, "", swap)
+    if not swapped:
+        return eff
+    try:
+        return out if _eq(normalize(copy.deepcopy(out)), en) else eff
+    except Exception:  # noqa: BLE001
+        return eff
 
 
 def _dump(data: Any) -> str:

@@ -1,9 +1,11 @@
 """Undo of device deletes and imports (1.4 C): UndoStore, POST /api/undo/{token}, shell undo bar."""
 import re
+from typing import List
 
+from pydantic import model_validator
 from starlette.testclient import TestClient
 
-from sme_sim_common.config import parse_text
+from sme_sim_common.config import StrictModel, parse_text
 from sme_sim_common.undo import UndoStore
 from sme_sim_common.web import STATIC_DIR, make_base_app
 
@@ -193,3 +195,77 @@ def test_store_peek_keeps_the_entry():
     s = UndoStore()
     tok = s.put(lambda: None, "x")
     assert s.peek(tok)[0] == "x" and tok in s and s.peek("nope") is None
+
+
+# --- #52: a product model that coerces (int -> float) and fills in a default, with yaml_normalize -------------------
+
+
+class CoercingDevice(StrictModel):
+    name: str
+    gain: float = 1.0
+    mode: str = "auto"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _fill_mode(cls, d):
+        return {**d, "mode": "auto"} if isinstance(d, dict) and "mode" not in d else d
+
+
+class CoercingConfig(StrictModel):
+    devices: List[CoercingDevice] = []
+
+
+class CoercingEngine(Engine):
+    def yaml_normalize(self, data):
+        return CoercingConfig.model_validate(data).model_dump(mode="json", exclude_defaults=True)
+
+    def _build(self, config):
+        return {d.name: {} for d in config.devices}
+
+
+COERCED = """# plant
+devices:
+  - name: a
+    gain: 2
+  # b: the PID loop of pump 2
+  - name: b   # tuned by hand
+    gain: 8
+    # mode left to its default
+  - name: c
+    gain: 3
+"""
+B_BLOCK = COERCED[COERCED.index("  # b:"):COERCED.index("  - name: c")]
+
+
+def _coercing(text, path=None):
+    eng = CoercingEngine(parse_text(text, CoercingConfig), config_text=text, config_path=path)
+    return eng, TestClient(make_base_app(eng, manage_engine=False))
+
+
+def test_delete_undo_after_other_edits_copies_a_coerced_device_as_written():
+    """#52: b's validated data (gain 8.0, mode filled in) differs from its text; it still comes back byte for byte."""
+    eng, c = _coercing(COERCED)
+    tok = c.delete("/api/devices/b").json()["undo"]
+    assert B_BLOCK not in eng.config_text
+    assert c.put("/api/devices/c/config", content="name: c\ngain: 5\n").status_code == 200
+    assert c.post(f"/api/undo/{tok}").json()["ok"]
+    assert [d.name for d in eng.config.devices] == ["a", "b", "c"] and eng.config.devices[2].gain == 5
+    text = eng.config_text
+    assert B_BLOCK in text and text.startswith("# plant\ndevices:\n  - name: a\n    gain: 2\n" + B_BLOCK)
+    assert "mode:" not in text and "8.0" not in text
+
+
+def test_delete_undo_after_other_edits_json_keeps_the_device_as_written(tmp_path):
+    """#52: the same for a .json config: b comes back with its own values and key order (gain 8, no mode)."""
+    import json
+
+    text = json.dumps({"devices": [{"name": "a", "gain": 2}, {"gain": 8, "name": "b"}, {"name": "c", "gain": 3}]},
+                      indent=2) + "\n"
+    eng, c = _coercing(text, tmp_path / "plant.json")
+    tok = c.delete("/api/devices/b").json()["undo"]
+    assert c.put("/api/devices/c/config", content="name: c\ngain: 5\n").status_code == 200
+    assert c.post(f"/api/undo/{tok}").json()["ok"]
+    b_text = text[text.index('    {\n      "gain": 8'):text.index('    {\n      "name": "c"')]
+    out = eng.config_text
+    assert b_text in out and json.loads(out)["devices"][1] == {"gain": 8, "name": "b"}
+    assert type(json.loads(out)["devices"][1]["gain"]) is int and "mode" not in out

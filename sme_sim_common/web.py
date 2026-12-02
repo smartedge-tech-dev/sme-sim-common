@@ -887,6 +887,32 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             engine.log_event("config", f"device {device} duplicated as {name}")
             return JSONResponse({"ok": True, "name": name, "device": dev})
 
+        def written_device(text: Optional[str], i: int, gone: dict) -> Optional[dict]:
+            """The item of device ``gone`` (data of item ``i``) as written in config ``text`` (#52), or None when the
+            text does not hold it as is (not parsable, a text format the product owns, ...)."""
+            if not text or not text.strip():
+                return None
+            try:
+                field = (model_cls.model_fields.get(devices_attr) if isinstance(model_cls, type) else None)
+                names = [devices_attr] + ([field.alias] if field is not None and field.alias else [])
+                body = text.lstrip("\ufeff")
+                data = json.loads(body) if body.lstrip().startswith(("{", "[")) else load_yaml(body)
+                listed = next((data[n] for n in names
+                               if isinstance(data, dict) and isinstance(data.get(n), list)), None)
+                if listed is None:
+                    return None
+                # its old position first, then any other item: whichever validates to the device's data
+                for raw in ([listed[i]] if i < len(listed) else []) + listed:
+                    if isinstance(raw, dict):
+                        try:
+                            if dump_item(item_model.model_validate(raw)) == gone:
+                                return raw
+                        except ValueError:
+                            continue
+            except Exception:  # noqa: BLE001 - not this text's format: the validated data is re-inserted
+                return None
+            return None
+
         async def device_delete(request: Request):
             device = request.path_params["device"]
             i, old = device_or_404(device)
@@ -919,7 +945,10 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
                             engine.set_running(*clock)  # #17: keep run / pause / scale
                     else:  # other edits since: re-insert it, copying its old lines when the data is unchanged
                         now = [dump_item(d) for d in device_items()]
-                        now.insert(min(i, len(now)), gone)  # back at its old list position
+                        # #52: the device as written in the text, not the validated data, so that it equals the
+                        # donor's item (coerced values, defaults filled in by the model would not)
+                        raw = written_device(before, i, gone)
+                        now.insert(min(i, len(now)), gone if raw is None else raw)  # back at its old list position
                         await apply_devices(now, donor=before)
                     engine.log_event("config", f"device {device} restored")
                     if device_restore_hook is None:
