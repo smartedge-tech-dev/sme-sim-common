@@ -134,6 +134,12 @@ def test_no_reserved_i18n_keys():
   （例如引用不存在）由 `export_xlsx` 返回，排在共通包警告（单元格长度上限等）之前。
 - `Sheet(..., required_headers=("value",))`：只要求表头有该列，单元格可空（`required` 仍是「存在且非空」）；
   `skip_blank=("value",)`：`value` 为空的行直接跳过、不报错（适用于 `Network` 这类 key / value 表）。
+- 行为编辑器按点限制：`behavior_targets_hook(engine, key)` 的返回值里除了点名，也可以放 dict：
+  `{"point": "coil1", "behavior_kinds": ["pulse", "expr", "follow"]}` 限制该点 PUT 接受的类型（删除 / `none`
+  始终允许，其它类型 400 并列出允许的类型），`Shell.behaviorEditor` 的下拉也只显示这些类型；
+  `{"point": "ir1", "editable": False, "reason": "read-only input register"}` 表示点存在但不可编辑
+  （PUT 返回 409，`detail` 为 reason；编辑器不打开对话框，以错误 toast 显示理由）。此时
+  `GET .../behavior-targets` 额外返回 `"targets": [...]`；只返回点名列表的产品行为不变。
 
 ### 配置写回
 

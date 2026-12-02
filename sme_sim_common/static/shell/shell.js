@@ -64,13 +64,17 @@
  *                                       opts: {onChange(ctl), name: "events", columns: [..], row(ev) -> [..]}.
  *                                       Returns null when the feature is off, else ctl = {el, update(events),
  *                                       shows(ev), filter(events?), exportCsv(), kinds(), hidden()}.
- *   Shell.behaviorEditor({device, point, spec, title, yaml, onApplied, refresh})  behavior dialog (#sh-behavior,
+ *   Shell.behaviorEditor({device, point, spec, title, yaml, kinds, onApplied, refresh})  behavior dialog (#sh-behavior,
  *                                       features.behaviorEditor) built from GET /api/behaviors: type select + one
  *                                       field per schema parameter, "Advanced: YAML" mode (opens there when `spec`
  *                                       has keys the schema lacks). Apply PUTs /api/devices/{device}/points/{point}/
  *                                       behavior. Only when the backend answers `editable: true` (the product
  *                                       registered behavior_apply_hook); else resolves null without a dialog.
  *                                       Promise of the PUT response, or null when cancelled. The shell adds no entry.
+ *                                       Type list per point: `kinds: [type, ..]` if given, else the point's
+ *                                       `behavior_kinds` from GET /api/devices/{device}/behavior-targets (`targets`);
+ *                                       a point listed there with `editable: false` gets an error toast with its
+ *                                       `reason` and no dialog (resolves null). No list = every schema type.
  *   Shell.behaviorsEditable()           Promise<bool>: feature on and the backend is `editable` (show your entry)
  *   Shell.behaviorYaml(spec)            a flat behavior spec as YAML text
  *   Shell.onMessage(msg)                optional: hand every /ws message to the shell (the shell opens no WS);
@@ -148,6 +152,7 @@
     "shell.beh.yaml_hint": "The whole behavior as YAML (type and parameters). Keys the form does not know are kept.",
     "shell.beh.kind.expr": "number or expression",
     "shell.beh.saved": "Behavior applied",
+    "shell.beh.not_editable": "{point} cannot take a behavior",
   }, I18N.en || {});
   I18N.ja = Object.assign({
     "shell.menu": "メニュー",
@@ -206,6 +211,7 @@
     "shell.beh.yaml_hint": "ビヘイビア全体（type とパラメータ）を YAML で記述します。フォームにないキーも保持されます。",
     "shell.beh.kind.expr": "数値または式",
     "shell.beh.saved": "ビヘイビアを適用しました",
+    "shell.beh.not_editable": "{point} にはビヘイビアを設定できません",
     "shell.undo.button": "元に戻す",
     "shell.undo.done": "元に戻しました",
     "shell.undo.runtime_reset": "設定を元に戻しました。実行状態はリセットされています",
@@ -269,6 +275,7 @@
     "shell.beh.yaml_hint": "用 YAML 描述整个行为（type 与参数）。表单中没有的键也会保留。",
     "shell.beh.kind.expr": "数值或表达式",
     "shell.beh.saved": "行为已应用",
+    "shell.beh.not_editable": "{point} 不能设置行为",
     "shell.undo.button": "撤销",
     "shell.undo.done": "已恢复",
     "shell.undo.runtime_reset": "已恢复配置，运行状态已重置",
@@ -680,6 +687,14 @@
     }
     return behInfo;
   }
+  // The point's entry in GET .../behavior-targets `targets` (products using the dict form of
+  // behavior_targets_hook), or null: no route, a plain point list, or the point is not listed.
+  function behaviorTarget(o) {
+    if (Array.isArray(o.kinds)) return Promise.resolve({ point: String(o.point), editable: true, behavior_kinds: o.kinds.map(String) });
+    return global.fetch(`/api/devices/${encodeURIComponent(o.device)}/behavior-targets`)
+      .then((r) => (r.ok ? r.json() : null)).catch(() => null)
+      .then((b) => (b && Array.isArray(b.targets) && b.targets.find((x) => x && x.point === String(o.point))) || null);
+  }
   function behaviorsEditable() {
     if (!feature("behaviorEditor")) return Promise.resolve(false);
     return behaviorInfo().then((i) => i.editable);
@@ -706,128 +721,139 @@
     if (!feature("behaviorEditor")) return Promise.resolve(null);
     return behaviorInfo(o.refresh).then((info) => {
       if (!info.editable) return null;
-      const spec = o.spec && typeof o.spec === "object" ? o.spec : {};
-      const byType = {};
-      info.types.forEach((x) => { byType[x.type] = x; });
-      const known = byType[spec.type];
-      const sel = h("select", { id: "sh-beh-type" }, h("option", { value: "none" }, t("shell.beh.none")),
-        info.types.map((x) => h("option", { value: x.type }, x.type)));
-      sel.value = known ? spec.type : "none";
-      const fields = h("div", { id: "sh-beh-fields", class: "sh-beh-fields" });
-      const adv = h("input", { type: "checkbox", id: "sh-beh-adv" });
-      const yamlTa = h("textarea", { id: "sh-beh-yaml", class: "sh-beh-yaml", rows: "8", spellcheck: "false" });
-      const yamlBox = h("div", { class: "sh-beh-yamlbox" }, h("p", { class: "sh-beh-hint" }, t("shell.beh.yaml_hint")), yamlTa);
-      const err = h("p", { id: "sh-beh-err", class: "sh-beh-err", role: "alert" });
-      const typeRow = h("label", { class: "sh-beh-row" }, h("span", null, t("shell.beh.type")), sel);
-      const inputs = {};
-      function renderFields(values) {
-        fields.textContent = "";
-        Object.keys(inputs).forEach((k) => delete inputs[k]);
-        const ty = byType[sel.value];
-        if (!ty) return;
-        ty.params.forEach((p) => {
-          const v = values[p.name];
-          let el;
-          if (p.kind === "bool") {
-            el = h("input", { type: "checkbox" });
-            el.checked = v !== undefined ? v === true : p.default === true;
-          } else if (p.kind === "choice") {
-            el = h("select", null, (p.choices || []).map((c) => h("option", { value: String(c) }, String(c))));
-            el.value = String(v !== undefined ? v : p.default != null ? p.default : (p.choices || [""])[0]);
-          } else {
-            const attrs = p.kind === "number" ? { type: "number", step: "any" } : { type: "text", spellcheck: "false" };
-            if (p.kind === "number" && p.min != null) attrs.min = String(p.min);
-            if (p.kind === "number" && p.max != null) attrs.max = String(p.max);
-            el = h("input", attrs);
-            if (p.default != null) el.placeholder = String(p.default);
-            else if (!p.required) el.placeholder = t("shell.beh.optional");
-            if (p.kind === "expr") el.title = t("shell.beh.kind.expr");
-            el.value = v !== undefined && v !== null ? String(v) : "";
-          }
-          el.id = `sh-beh-p-${p.name}`;
-          el.name = p.name;
-          inputs[p.name] = { p, el };
-          fields.append(h("label", { class: p.kind === "bool" ? "sh-beh-row sh-beh-check" : "sh-beh-row" },
-            h("span", null, p.name + (p.required ? " *" : "")), el));
-        });
-      }
-      function collect() {
-        if (sel.value === "none") return { spec: { type: "none" } };
-        const out = { type: sel.value };
-        // Keys the form does not show survive a form edit when the type stays the same.
-        if (sel.value === spec.type) Object.keys(spec).forEach((k) => { if (!(k in inputs)) out[k] = spec[k]; });
-        for (const name of Object.keys(inputs)) {
-          const { p, el } = inputs[name];
-          if (p.kind === "bool") { out[name] = el.checked; continue; }
-          if (p.kind === "choice") { out[name] = el.value; continue; }
-          const raw = el.value.trim();
-          if (!raw) {
-            if (p.required) return { error: t("shell.beh.required", { name }) };
-            delete out[name];
-            continue;
-          }
-          out[name] = (p.kind === "number" || p.kind === "expr") && NUM_RE.test(raw) ? Number(raw) : raw;
+      return behaviorTarget(o).then((target) => {
+        if (target && target.editable === false) {
+          toast(target.reason || t("shell.beh.not_editable", { point: o.point }), "error");
+          return null;
         }
-        return { spec: out };
-      }
-      function setAdv(on) {
-        adv.checked = on;
-        yamlBox.hidden = !on;
-        fields.hidden = on;
-        typeRow.hidden = on;
-      }
-      sel.addEventListener("change", () => renderFields(sel.value === spec.type ? spec : {}));
-      adv.addEventListener("change", () => {
-        if (adv.checked) { const c = collect(); yamlTa.value = behaviorYaml(c.spec || spec); }
-        setAdv(adv.checked);
+        return behaviorDialog(o, info, target && Array.isArray(target.behavior_kinds) ? target.behavior_kinds : null);
       });
-      const applyBtn = h("button", { type: "submit", id: "sh-beh-apply", class: "btn primary", value: "apply" }, t("shell.beh.apply"));
-      const cancelBtn = h("button", { type: "button", id: "sh-beh-cancel", class: "btn" }, t("shell.beh.cancel"));
-      const title = o.title || t("shell.beh.title", { point: o.point });
-      const form = h("form", { method: "dialog", class: "sh-beh-body" },
-        h("h2", { id: "sh-beh-title", class: "sh-beh-title" }, String(title)),
-        typeRow, fields,
-        h("label", { class: "sh-beh-row sh-beh-check" }, h("span", null, t("shell.beh.advanced")), adv),
-        yamlBox, err,
-        h("div", { class: "sh-beh-btns" }, cancelBtn, applyBtn));
-      const dlg = h("dialog", { id: "sh-behavior", class: "sh-dialog sh-beh", "aria-labelledby": "sh-beh-title" }, form);
-      renderFields(known ? spec : {});
-      // Keys the form does not know (or a type the schema lacks) open in YAML mode so nothing is lost.
-      const extra = known && Object.keys(spec).some((k) => k !== "type" && !known.params.some((p) => p.name === k));
-      const startAdv = Boolean(o.yaml || extra || (spec.type && !known && spec.type !== "none" && spec.type !== "static"));
-      if (startAdv) yamlTa.value = behaviorYaml(spec);
-      setAdv(startAdv);
-      let result = null;
-      cancelBtn.addEventListener("click", () => dlg.close());
-      form.addEventListener("submit", (ev) => {
-        ev.preventDefault();
-        let body;
-        if (adv.checked) body = { yaml: yamlTa.value };
-        else {
-          const c = collect();
-          if (c.error) { err.textContent = c.error; return; }
-          body = { behavior: c.spec };
+    });
+  }
+  function behaviorDialog(o, info, allowed) {
+    const spec = o.spec && typeof o.spec === "object" ? o.spec : {};
+    const byType = {};
+    info.types.forEach((x) => { byType[x.type] = x; });
+    const known = byType[spec.type];
+    const sel = h("select", { id: "sh-beh-type" }, h("option", { value: "none" }, t("shell.beh.none")),
+      // Only the point's allowed types (#20); the current type stays listed so the dialog shows it.
+      info.types.filter((x) => !allowed || allowed.includes(x.type) || x.type === spec.type)
+        .map((x) => h("option", { value: x.type }, x.type)));
+    sel.value = known ? spec.type : "none";
+    const fields = h("div", { id: "sh-beh-fields", class: "sh-beh-fields" });
+    const adv = h("input", { type: "checkbox", id: "sh-beh-adv" });
+    const yamlTa = h("textarea", { id: "sh-beh-yaml", class: "sh-beh-yaml", rows: "8", spellcheck: "false" });
+    const yamlBox = h("div", { class: "sh-beh-yamlbox" }, h("p", { class: "sh-beh-hint" }, t("shell.beh.yaml_hint")), yamlTa);
+    const err = h("p", { id: "sh-beh-err", class: "sh-beh-err", role: "alert" });
+    const typeRow = h("label", { class: "sh-beh-row" }, h("span", null, t("shell.beh.type")), sel);
+    const inputs = {};
+    function renderFields(values) {
+      fields.textContent = "";
+      Object.keys(inputs).forEach((k) => delete inputs[k]);
+      const ty = byType[sel.value];
+      if (!ty) return;
+      ty.params.forEach((p) => {
+        const v = values[p.name];
+        let el;
+        if (p.kind === "bool") {
+          el = h("input", { type: "checkbox" });
+          el.checked = v !== undefined ? v === true : p.default === true;
+        } else if (p.kind === "choice") {
+          el = h("select", null, (p.choices || []).map((c) => h("option", { value: String(c) }, String(c))));
+          el.value = String(v !== undefined ? v : p.default != null ? p.default : (p.choices || [""])[0]);
+        } else {
+          const attrs = p.kind === "number" ? { type: "number", step: "any" } : { type: "text", spellcheck: "false" };
+          if (p.kind === "number" && p.min != null) attrs.min = String(p.min);
+          if (p.kind === "number" && p.max != null) attrs.max = String(p.max);
+          el = h("input", attrs);
+          if (p.default != null) el.placeholder = String(p.default);
+          else if (!p.required) el.placeholder = t("shell.beh.optional");
+          if (p.kind === "expr") el.title = t("shell.beh.kind.expr");
+          el.value = v !== undefined && v !== null ? String(v) : "";
         }
-        err.textContent = "";
-        applyBtn.disabled = true;
-        const url = `/api/devices/${encodeURIComponent(o.device)}/points/${encodeURIComponent(o.point)}/behavior`;
-        global.fetch(url, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
-          .then((r) => r.json().catch(() => null).then((b) => {
-            if (!r.ok) throw new Error(errorText(b, r.status));
-            result = b || { ok: true };
-            dlg.close();
-            toast(t("shell.beh.saved"), "ok");
-            if (typeof o.onApplied === "function") o.onApplied(result);
-          }))
-          .catch((e) => { err.textContent = e.message || String(e); })
-          .then(() => { applyBtn.disabled = false; });
+        el.id = `sh-beh-p-${p.name}`;
+        el.name = p.name;
+        inputs[p.name] = { p, el };
+        fields.append(h("label", { class: p.kind === "bool" ? "sh-beh-row sh-beh-check" : "sh-beh-row" },
+          h("span", null, p.name + (p.required ? " *" : "")), el));
       });
-      if (behDlg) { if (behDlg.open) behDlg.close(); behDlg.replaceWith(dlg); } else doc.body.append(dlg);
-      behDlg = dlg;
-      return new Promise((resolve) => {
-        dlg.addEventListener("close", () => resolve(result), { once: true });
-        dlg.showModal();
-      });
+    }
+    function collect() {
+      if (sel.value === "none") return { spec: { type: "none" } };
+      const out = { type: sel.value };
+      // Keys the form does not show survive a form edit when the type stays the same.
+      if (sel.value === spec.type) Object.keys(spec).forEach((k) => { if (!(k in inputs)) out[k] = spec[k]; });
+      for (const name of Object.keys(inputs)) {
+        const { p, el } = inputs[name];
+        if (p.kind === "bool") { out[name] = el.checked; continue; }
+        if (p.kind === "choice") { out[name] = el.value; continue; }
+        const raw = el.value.trim();
+        if (!raw) {
+          if (p.required) return { error: t("shell.beh.required", { name }) };
+          delete out[name];
+          continue;
+        }
+        out[name] = (p.kind === "number" || p.kind === "expr") && NUM_RE.test(raw) ? Number(raw) : raw;
+      }
+      return { spec: out };
+    }
+    function setAdv(on) {
+      adv.checked = on;
+      yamlBox.hidden = !on;
+      fields.hidden = on;
+      typeRow.hidden = on;
+    }
+    sel.addEventListener("change", () => renderFields(sel.value === spec.type ? spec : {}));
+    adv.addEventListener("change", () => {
+      if (adv.checked) { const c = collect(); yamlTa.value = behaviorYaml(c.spec || spec); }
+      setAdv(adv.checked);
+    });
+    const applyBtn = h("button", { type: "submit", id: "sh-beh-apply", class: "btn primary", value: "apply" }, t("shell.beh.apply"));
+    const cancelBtn = h("button", { type: "button", id: "sh-beh-cancel", class: "btn" }, t("shell.beh.cancel"));
+    const title = o.title || t("shell.beh.title", { point: o.point });
+    const form = h("form", { method: "dialog", class: "sh-beh-body" },
+      h("h2", { id: "sh-beh-title", class: "sh-beh-title" }, String(title)),
+      typeRow, fields,
+      h("label", { class: "sh-beh-row sh-beh-check" }, h("span", null, t("shell.beh.advanced")), adv),
+      yamlBox, err,
+      h("div", { class: "sh-beh-btns" }, cancelBtn, applyBtn));
+    const dlg = h("dialog", { id: "sh-behavior", class: "sh-dialog sh-beh", "aria-labelledby": "sh-beh-title" }, form);
+    renderFields(known ? spec : {});
+    // Keys the form does not know (or a type the schema lacks) open in YAML mode so nothing is lost.
+    const extra = known && Object.keys(spec).some((k) => k !== "type" && !known.params.some((p) => p.name === k));
+    const startAdv = Boolean(o.yaml || extra || (spec.type && !known && spec.type !== "none" && spec.type !== "static"));
+    if (startAdv) yamlTa.value = behaviorYaml(spec);
+    setAdv(startAdv);
+    let result = null;
+    cancelBtn.addEventListener("click", () => dlg.close());
+    form.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      let body;
+      if (adv.checked) body = { yaml: yamlTa.value };
+      else {
+        const c = collect();
+        if (c.error) { err.textContent = c.error; return; }
+        body = { behavior: c.spec };
+      }
+      err.textContent = "";
+      applyBtn.disabled = true;
+      const url = `/api/devices/${encodeURIComponent(o.device)}/points/${encodeURIComponent(o.point)}/behavior`;
+      global.fetch(url, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+        .then((r) => r.json().catch(() => null).then((b) => {
+          if (!r.ok) throw new Error(errorText(b, r.status));
+          result = b || { ok: true };
+          dlg.close();
+          toast(t("shell.beh.saved"), "ok");
+          if (typeof o.onApplied === "function") o.onApplied(result);
+        }))
+        .catch((e) => { err.textContent = e.message || String(e); })
+        .then(() => { applyBtn.disabled = false; });
+    });
+    if (behDlg) { if (behDlg.open) behDlg.close(); behDlg.replaceWith(dlg); } else doc.body.append(dlg);
+    behDlg = dlg;
+    return new Promise((resolve) => {
+      dlg.addEventListener("close", () => resolve(result), { once: true });
+      dlg.showModal();
     });
   }
 

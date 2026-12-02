@@ -142,6 +142,15 @@ All optional; products pass them instead of re-implementing the standard routes.
 - `Sheet(..., required_headers=("value",))`: the column must exist but cells may be empty (`required` keeps
   "present and non-empty"); `skip_blank=("value",)` silently skips rows whose `value` is empty (key / value
   sheets such as `Network`).
+- Behavior editor limits per point: `behavior_targets_hook(engine, key)` may return dicts next to plain point
+  names: `{"point": "coil1", "behavior_kinds": ["pulse", "expr", "follow"]}` limits the types `PUT
+  /api/devices/{device}/points/{point}/behavior` accepts (removal / `none` always allowed; other types are 400
+  naming the allowed ones) and the types `Shell.behaviorEditor` offers; `{"point": "ir1", "editable": False,
+  "reason": "read-only input register"}` lists a point that exists but cannot take a behavior (PUT is 409 with
+  the reason as `detail`, the editor shows it as an error toast instead of opening). `GET
+  .../behavior-targets` then also answers `"targets": [{point, editable, behavior_kinds?, reason?}, ...]`; plain
+  name lists answer `{"points": [...]}` as before. `Shell.behaviorEditor({..., kinds: [...]})` limits the type
+  list from the front end only (the backend list still decides on PUT).
 
 ### Config write-back
 
