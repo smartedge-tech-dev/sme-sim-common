@@ -118,10 +118,17 @@ def add_validate_args(ap: argparse.ArgumentParser, *, templates: bool = True) ->
 def run_validate(argv: Sequence[str], *, prog: str, load: Callable[[Path], Any],
                  build: Optional[Callable[[Any, Path], Any]] = None,
                  before: Optional[Callable[[argparse.Namespace], None]] = None,
-                 summary: Optional[Callable[[Any], str]] = None) -> int:
+                 summary: Optional[Callable[[Any], str]] = None, config_model: Optional[type] = None,
+                 config_errors: Optional[dict] = None) -> int:
     """``<prog> validate CONFIG``: ``load(path)`` the config, then ``build(cfg, path)`` once (e.g. construct the
     Engine to compile behaviors). Returns 0 when valid, 2 on a config error (message on stderr).
-    ``before(args)`` runs first (e.g. load user templates from ``--templates-dir``)."""
+    ``before(args)`` runs first (e.g. load user templates from ``--templates-dir``).
+
+    A YAML / JSON syntax or pydantic validation error (or a
+    :class:`~sme_sim_common.config_errors.ConfigError`) is printed one line per error (#23):
+    ``<file>:<line>: <path>: <message> (hint: ...)`` after ``<file>: invalid, N error(s)``. ``config_model`` (the
+    root model, for "did you mean" hints) and ``config_errors`` (``locate`` / ``hints`` / ``extra`` /
+    ``item_keys``) are passed to :func:`~sme_sim_common.config_errors.locate_errors`."""
     ap = add_validate_args(argparse.ArgumentParser(prog=f"{prog} validate", description="check a config file"))
     args = ap.parse_args(list(argv))
     if args.config is None and args.config_opt is None:
@@ -137,7 +144,32 @@ def run_validate(argv: Sequence[str], *, prog: str, load: Callable[[Path], Any],
         if build is not None:
             build(cfg, path)
     except Exception as e:  # file, YAML, validation or build error
-        print(f"{path}: invalid\n{e}", file=sys.stderr)
+        lines = _located_lines(e, path, config_model, config_errors)
+        if lines is None:
+            print(f"{path}: invalid\n{e}", file=sys.stderr)
+        else:
+            print(f"{path}: invalid, {len(lines)} error(s)", *lines, sep="\n", file=sys.stderr)
         return 2
     print(f"{path}: OK" + (f" ({summary(cfg)})" if summary else ""))
     return 0
+
+
+def _located_lines(e: BaseException, path: Path, model: Optional[type],
+                   hooks: Optional[dict]) -> Optional[list]:
+    """``<file>:<line>: ...`` lines of a config text error, ``None`` for other errors."""
+    import json
+
+    import yaml
+    from pydantic import ValidationError
+
+    from .config_errors import ConfigError, locate_errors
+
+    if isinstance(e, ConfigError):
+        return [x.text(str(path)) for x in e.errors]
+    if not isinstance(e, (yaml.YAMLError, json.JSONDecodeError, ValidationError)):
+        return None
+    try:
+        text: Optional[str] = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        text = None
+    return [x.text(str(path)) for x in locate_errors(e, text, **{"model": model, **(hooks or {})})]

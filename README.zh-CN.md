@@ -152,6 +152,10 @@ def test_no_reserved_i18n_keys():
   `config_text` 的地方都用它，在 engine 上设置 `yaml_identity_keys` / `yaml_mask` 即可。
 - `replace_yaml_list_item(text, "chargers", "id", "0123", item)`：只替换 `id` 等于 `"0123"`（按 `str`
   比较）的列表项；没有则把 `item` 追加到末尾；`item=None` 时删除该项。其它项的行和注释原样保留。
+- 配置文本错误（`sme_sim_common.config_errors`）：`locate_errors(exc, text, model=..., locate=..., hints=...)` 把
+  YAML / JSON 语法错误与 pydantic `ValidationError` 变成每错一行 `<path>: <message> (hint: ...)`（带行号）；
+  `PUT /api/config` 与 `run_validate` 已接入，产品通过 `make_base_app(config_errors=...)` /
+  `run_validate(config_errors=...)` 传入专有的 `locate` / `hints`。
 
 ### MCP 端点、`/healthz`、JSON 日志
 

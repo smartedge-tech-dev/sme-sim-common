@@ -181,6 +181,20 @@ class RowError:
             d["line"] = self.line
         return d
 
+    def text(self) -> str:
+        """The single text rendering of an import / config error: ``"<sheet> row N, column 'x': <path>: <message>"``
+        (row / column parts when known; ``"<sheet>:<line>: ..."`` for a text line without a row, the same
+        location form as the CLI's ``<file>:<line>:``). :func:`pydantic_errors` builds its lines with it."""
+        where = self.sheet
+        if self.row is not None:
+            where += f" row {self.row}"
+        elif self.line is not None:
+            where = f"{where}:{self.line}" if where else f"line {self.line}"
+        if self.column is not None:
+            where += f", column {self.column!r}"
+        body = f"{self.path}: {self.message}" if self.path else self.message
+        return f"{where}: {body}" if where else body
+
 
 class RowMessage(str):
     """A plain message string (equal to and serialised as its text) that also carries its :class:`RowError` in
@@ -225,10 +239,15 @@ def error_details(messages: Optional[Sequence[Any]]) -> List[Dict[str, Any]]:
     return [parse_row_error(m).to_dict() for m in (messages or [])]
 
 
-def pydantic_errors(e: ValidationError, prefix: str, columns: Optional[Sequence[str]] = None) -> List[str]:
+def pydantic_errors(e: ValidationError, prefix: str, columns: Optional[Sequence[str]] = None, *,
+                    model: Optional[type] = None, hints: Any = None) -> List[str]:
     """``"<prefix>, column 'x': loc: message"`` lines; a location that is not a column is blamed on ``extra``.
     The lines are :class:`RowMessage` strings whose ``.detail`` has the sheet / row (parsed from a
-    ``"<sheet> row N"`` prefix, else the whole prefix is the sheet), the column and the pydantic ``path``."""
+    ``"<sheet> row N"`` prefix, else the whole prefix is the sheet), the column and the pydantic ``path``.
+    A fix hint (:func:`sme_sim_common.config_errors.error_hint`; "did you mean" needs the row's ``model``) is
+    appended to the message as ``" (hint: ...)"``; the text is :meth:`RowError.text`."""
+    from .config_errors import error_hint
+
     cols = set(columns or ())
     pm = _PREFIX_RE.match(prefix)
     sheet, row = (pm["sheet"], int(pm["row"])) if pm else (prefix, None)
@@ -237,9 +256,10 @@ def pydantic_errors(e: ValidationError, prefix: str, columns: Optional[Sequence[
         loc = [str(x) for x in err["loc"]]
         col = (loc[0] if loc[0] in cols else EXTRA if EXTRA in cols else None) if loc and cols else None
         msg = str(err["msg"]).removeprefix("Value error, ")
-        text = f"{prefix}{', column ' + repr(col) if col else ''}: {'.'.join(loc) + ': ' if loc else ''}{msg}"
-        out.append(RowMessage(text, RowError(sheet=sheet, row=row, column=col, message=msg,
-                                             path=".".join(loc) or None)))
+        hint = error_hint(err, tuple(err["loc"]), msg, model=model, hints=hints)
+        detail = RowError(sheet=sheet, row=row, column=col, message=msg + (f" (hint: {hint})" if hint else ""),
+                          path=".".join(loc) or None)
+        out.append(RowMessage(detail.text(), detail))
     return out
 
 

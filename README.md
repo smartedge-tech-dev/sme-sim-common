@@ -170,6 +170,29 @@ fall back to rewriting more when the layout is unusual.
   without `-c`), copying the bundled demo there on the first run; `user_data_dir("sme-foo-sim")` is
   `~/.sme-foo-sim`.
 
+#### Config text errors
+
+`sme_sim_common.config_errors` turns a YAML / JSON syntax error or a pydantic `ValidationError` of a config text
+into one line per error: `[<source>:]<line>: <path>: <message> (hint: ...)`. List items in the path are named by
+their `name` / `id` (`devices[PCS-1].points[p_setpoint].datatype`), the line comes from the text, and generic
+hints cover unknown keys ("did you mean 'datatype:'?") and unquoted `ON` / `OFF` read as booleans.
+
+- `locate_errors(exc, text, *, model=None, item_keys=("name", "id"), locate=None, hints=None, extra=None)` ->
+  `[LocatedError]`; `format_errors(exc, text, source=None, **kw)` -> `[str]`.
+- `LocatedError(message, path, loc_path, line, column, hint)`: `.text(source=None)`, `.to_row_error(sheet="config")`
+  (the `error_details` item shape of the Excel import).
+- `ConfigError(errors)`: `str()` is one line per error without a source; `.text(source)` prefixes `<source>:`.
+  `load_file_checked(path, model_cls, **kw)` is `load_file` raising it.
+- Product hooks are plain functions: `locate(message, data) -> loc` for model-level errors without a `loc`,
+  `hints(err, loc, message) -> str | None` (tried first), `extra(data) -> [message]` for further problems.
+  Pass them as `make_base_app(..., config_errors={"locate": ..., "hints": ...})` and
+  `run_validate(..., config_model=Model, config_errors={...})`.
+- `PUT /api/config` and `PUT /api/devices/{device}/config` answer 400 with `detail` / `error` (the lines joined
+  with `"; "`), `errors` (one line each) and `error_details` (`{sheet: "config", message, path, line}`).
+  `<prog> validate` prints `<file>: invalid, N error(s)` and then `<file>:<line>: ...` lines (exit code 2).
+- Excel import messages keep their text; `pydantic_errors(..., model=Model)` adds the same hints, and
+  `RowError.text()` is the single text rendering of a structured error.
+
 ### MCP endpoint, `/healthz`, JSON logs
 
 `pip install "sme-sim-common[mcp]"` adds the official `mcp` SDK (2.x). The product registers tools, usually

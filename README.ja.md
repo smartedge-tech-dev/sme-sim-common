@@ -156,6 +156,10 @@ def test_no_reserved_i18n_keys():
 - `replace_yaml_list_item(text, "chargers", "id", "0123", item)`：`id` が `"0123"`（`str` で比較）の
   リスト項目だけを置き換え、該当がなければ `item` を末尾に追加し、`item=None` なら削除します。
   他の項目の行とコメントはそのまま残ります。
+- 設定テキストのエラー（`sme_sim_common.config_errors`）：`locate_errors(exc, text, model=..., locate=..., hints=...)`
+  が YAML / JSON の構文エラーと pydantic `ValidationError` を 1 エラー 1 行の `<path>: <message> (hint: ...)`（行番号付き）
+  にします。`PUT /api/config` と `run_validate` は対応済みで、製品固有の `locate` / `hints` は
+  `make_base_app(config_errors=...)` / `run_validate(config_errors=...)` で渡します。
 
 ### MCP エンドポイント・`/healthz`・JSON ログ
 
