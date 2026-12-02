@@ -30,6 +30,7 @@ import copy
 import datetime as _dt
 import json
 import logging
+import re
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import yaml
@@ -51,6 +52,7 @@ AUTO_IDENTITY_KEYS: Tuple[str, ...] = ("name", "id")
 _MISSING = object()
 _PLAIN_TYPES = (bool, int, float, str)
 _KEY_MARK = "__sme_sim_common_merge_key__"
+_ALIAS = re.compile(r"\*[^\s,\[\]{}]+")
 
 
 class _Fallback(Exception):
@@ -299,15 +301,21 @@ def _align(path: str, old: list, new: list, keys: Mapping[str, Tuple[str, ...]],
 
     Items are matched by identity key (registered or auto), else by index when the lengths match, else not at all.
     ``loose`` (text merge only, sme-sim-common#33) matches more, so that the text of an item and its comments are
-    kept: without identity keys, a pure permutation is matched by value, any other change by the longest common
-    subsequence of values (type-aware); then :func:`_pair_gaps` pairs the items left over.
+    kept: identity keys that occur more than once are matched among themselves (:func:`_ident_pairs`); without
+    identity keys, a pure permutation is matched by value, any other change by the longest common subsequence of
+    values (type-aware); then :func:`_pair_gaps` and :func:`_pair_similar` pair the items left over and
+    :func:`_stable` keeps equal items in their order.
     """
     spec = keys.get(path)
     for ks, strict in ([(spec, False)] if spec else [((k,), True) for k in AUTO_IDENTITY_KEYS]):
+        if loose:
+            lp = _ident_pairs(old, new, ks, strict)
+            if lp is not None:
+                return _stable(_pair_gaps(_pair_similar(lp, old, new, ks), old, new), old, new)
+            continue
         oi, ni = _index(old, ks, strict), _index(new, ks, strict)
         if oi is not None and ni is not None and (old or new):
-            pairs = [oi.get(ident) for ident in ni]
-            return _pair_gaps(pairs, old, new) if loose else pairs
+            return [oi.get(ident) for ident in ni]
     if not loose:
         return list(range(len(new))) if len(old) == len(new) else [None] * len(new)
     ok, nk = [_ckey(v) for v in old], [_ckey(v) for v in new]
@@ -326,15 +334,65 @@ def _align(path: str, old: list, new: list, keys: Mapping[str, Tuple[str, ...]],
     for j, i in enumerate(pairs):
         if i is None and free.get(repr(nk[j])):
             pairs[j] = free[repr(nk[j])].pop(0)
-    return _pair_gaps(pairs, old, new)
+    return _stable(_pair_gaps(_pair_similar(pairs, old, new, ()), old, new), old, new)
 
 
-def _ckey(v: Any) -> Any:
-    """Hashable, type-aware key of a value: equal keys <=> :func:`_eq` values (NaN aside)."""
-    if isinstance(v, dict):
-        return ("map", tuple(sorted(((_ckey(k), _ckey(x)) for k, x in v.items()), key=repr)))
-    if isinstance(v, (list, tuple)):
-        return ("seq", tuple(_ckey(x) for x in v))
+def _ident_pairs(old: list, new: list, ks: Tuple[str, ...], strict: bool) -> Optional[List[Optional[int]]]:
+    """Identity matching that tolerates duplicated identity keys (text merge only, sme-sim-common#33): an identity
+    that occurs once on each side is matched by it; the items sharing an identity that occurs more than once are
+    matched among themselves: equal values first (in order), then by similarity, then by position. ``None`` when the
+    items are not all mappings (with ``strict``: carrying ``ks``) or an identity is not hashable."""
+    if not (old or new) or not all(isinstance(it, dict) for it in old + new):
+        return None
+    if strict and not all(all(k in it for k in ks) for it in old + new):
+        return None
+    groups: Dict[Any, Tuple[List[int], List[int]]] = {}
+    try:
+        for side, items in ((0, old), (1, new)):
+            for i, it in enumerate(items):
+                ident = tuple((type(v), v) for v in (it.get(k) for k in ks))  # type-aware: 1 is not 1.0
+                groups.setdefault(ident, ([], []))[side].append(i)
+    except TypeError:  # unhashable identity value
+        return None
+    pairs: List[Optional[int]] = [None] * len(new)
+    for os_, ns in groups.values():
+        if len(os_) == 1 and len(ns) == 1:
+            pairs[ns[0]] = os_[0]
+            continue
+        left = list(os_)
+        rest = []
+        for j in ns:
+            i = next((i for i in left if _eq(old[i], new[j])), None)
+            if i is None:
+                rest.append(j)
+            else:
+                pairs[j] = i
+                left.remove(i)
+        # the rest: the most similar first (:func:`_similarity`), ties by the closer rank in the group
+        cand = sorted((-(_similarity(old[i], new[j], ks) or 0.0), abs(a - b), b, a)
+                      for a, i in enumerate(left) for b, j in enumerate(rest))
+        taken: set = set()
+        for _s, _d, b, a in cand:
+            if pairs[rest[b]] is None and left[a] not in taken:
+                pairs[rest[b]] = left[a]
+                taken.add(left[a])
+    return pairs
+
+
+def _ckey(v: Any, _active: Optional[set] = None) -> Any:
+    """Hashable, type-aware key of a value: equal keys <=> :func:`_eq` values (NaN aside). A container that contains
+    itself (YAML alias to an enclosing anchor) is keyed ``("cycle",)`` where it recurs."""
+    if isinstance(v, (dict, list, tuple)):
+        active = set() if _active is None else _active
+        if id(v) in active:
+            return ("cycle",)
+        active.add(id(v))
+        try:
+            if isinstance(v, dict):
+                return ("map", tuple(sorted(((_ckey(k, active), _ckey(x, active)) for k, x in v.items()), key=repr)))
+            return ("seq", tuple(_ckey(x, active) for x in v))
+        finally:
+            active.discard(id(v))
     try:
         hash(v)
     except TypeError:
@@ -374,7 +432,8 @@ def _pair_gaps(pairs: List[Optional[int]], old: list, new: list) -> List[Optiona
     """Take an item that disappeared and one that appeared at the same place as one edited item (e.g. its identity
     key renamed, sme-sim-common#33): a run of unmatched new items between two matched neighbours (or the list ends)
     is paired one by one with the unmatched old items between the same neighbours in ``old``, when both runs have
-    the same length and the paired items are both mappings or both not. Anything else stays unpaired.
+    the same length and the paired items are both mappings or both not. Runs of other lengths are left to
+    :func:`_pair_similar`.
     """
     used = {i for i in pairs if i is not None}
     j = 0
@@ -398,6 +457,61 @@ def _pair_gaps(pairs: List[Optional[int]], old: list, new: list) -> List[Optiona
     return pairs
 
 
+def _similarity(a: Any, b: Any, ks: Tuple[str, ...]) -> Optional[float]:
+    """Share of equal entries of two mappings, ignoring the identity keys ``ks``: keys present on both sides with
+    :func:`_eq` values, over all keys of either side. ``None`` when they are not both mappings or have no other
+    keys."""
+    if not (isinstance(a, dict) and isinstance(b, dict)):
+        return None
+    other = [k for k in list(a) + [k for k in b if k not in a] if k not in ks]
+    if not other:
+        return None
+    return sum(1 for k in other if k in a and k in b and _eq(a[k], b[k])) / len(other)
+
+
+def _pair_similar(pairs: List[Optional[int]], old: list, new: list, ks: Tuple[str, ...]) -> List[Optional[int]]:
+    """Pair the items still left over by similarity (sme-sim-common#33).
+
+    Rule: an unmatched old and an unmatched new mapping item are taken as one edited item (e.g. its identity key
+    renamed, maybe also moved, while other items were inserted or removed around it) when more than half of the
+    keys other than the identity keys ``ks`` (counted over both items) are present on both sides with equal values,
+    i.e. :func:`_similarity` > 0.5. Pairs are chosen greedily, the most similar first, ties by the closer position.
+    Items without such a partner are true inserts / removals.
+    """
+    used = {i for i in pairs if i is not None}
+    gone = [i for i in range(len(old)) if i not in used]
+    if not gone:
+        return pairs
+    cand = []
+    for j, p in enumerate(pairs):
+        if p is not None:
+            continue
+        for i in gone:
+            s = _similarity(old[i], new[j], ks)
+            if s is not None and s > 0.5:
+                cand.append((-s, abs(i - j), j, i))
+    for _s, _d, j, i in sorted(cand):
+        if pairs[j] is None and i not in used:
+            pairs[j] = i
+            used.add(i)
+    return pairs
+
+
+def _stable(pairs: List[Optional[int]], old: list, new: list) -> List[Optional[int]]:
+    """Among matched items whose old values are all equal and whose new values are all equal, give the old items to
+    the new ones in their order (sme-sim-common#33): identical items never swap places, so their comments stay
+    with the item at the same relative position."""
+    groups: Dict[str, List[int]] = {}
+    for j, i in enumerate(pairs):
+        if i is not None:
+            groups.setdefault(repr((_ckey(old[i]), _ckey(new[j]))), []).append(j)
+    for js in groups.values():
+        if len(js) > 1:
+            for j, i in zip(js, sorted(pairs[j] for j in js)):  # type: ignore[type-var]
+                pairs[j] = i
+    return pairs
+
+
 def _lis(seq: List[int]) -> List[int]:
     """A longest increasing subsequence of ``seq`` (distinct values)."""
     tails: List[int] = []  # positions in seq
@@ -418,51 +532,64 @@ def _lis(seq: List[int]) -> List[int]:
     return out[::-1]
 
 
-def _unmask(old: Any, new: Any, path: str, keys: Mapping[str, Tuple[str, ...]], mask: Optional[str]) -> Any:
+def _unmask(old: Any, new: Any, path: str, keys: Mapping[str, Tuple[str, ...]], mask: Optional[str],
+            _memo: Optional[dict] = None) -> Any:
     if mask is None:
         return new
     if isinstance(new, str) and new == mask:
         return old if old is not None else _MISSING
+    memo = {} if _memo is None else _memo  # self-referencing data: a container recurs as its own result
+    if isinstance(new, (dict, list)) and id(new) in memo:
+        return memo[id(new)]
     if isinstance(new, dict):
         o = old if isinstance(old, dict) else {}
-        out = {}
+        out: dict = {}
+        memo[id(new)] = out
         for k, v in new.items():
-            r = _unmask(o.get(k), v, _join(path, k), keys, mask)
+            r = _unmask(o.get(k), v, _join(path, k), keys, mask, memo)
             if r is not _MISSING:
                 out[k] = r
         return out
     if isinstance(new, list):
         o = old if isinstance(old, list) else []
         pairs = _align(path, o, new, keys)
-        res = []
+        res: list = []
+        memo[id(new)] = res
         for v, i in zip(new, pairs):
-            r = _unmask(o[i] if i is not None else None, v, path + "[]", keys, mask)
+            r = _unmask(o[i] if i is not None else None, v, path + "[]", keys, mask, memo)
             if r is not _MISSING:
                 res.append(r)
         return res
     return new
 
 
-def _blend(o: Any, n: Any, on: Any, nn: Any, path: str, keys: Mapping[str, Tuple[str, ...]]) -> Any:
+def _blend(o: Any, n: Any, on: Any, nn: Any, path: str, keys: Mapping[str, Tuple[str, ...]],
+           _memo: Optional[dict] = None) -> Any:
     """Data to write: ``o`` (old raw) where the normalized values agree, else ``n`` (new raw). ``_MISSING`` = absent."""
     if _same(on, nn):
         return o
+    memo = {} if _memo is None else _memo  # self-referencing data: a recurring pair yields the same result
+    mk = (id(o), id(n), id(on), id(nn))
+    if mk in memo:
+        return memo[mk]
     if isinstance(o, dict) and isinstance(n, dict) and isinstance(on, dict) and isinstance(nn, dict):
-        out = {}
+        out: dict = {}
+        memo[mk] = out
         for k in list(o) + [k for k in n if k not in o]:
             r = _blend(o.get(k, _MISSING), n.get(k, _MISSING), on.get(k, _MISSING), nn.get(k, _MISSING),
-                       _join(path, k), keys)
+                       _join(path, k), keys, memo)
             if r is not _MISSING:
                 out[k] = r
         return out
     if (isinstance(o, list) and isinstance(n, list) and isinstance(on, list) and isinstance(nn, list)
             and len(on) == len(o) and len(nn) == len(n)):
-        out_l = []
+        out_l: list = []
+        memo[mk] = out_l
         for j, i in enumerate(_align(path, o, n, keys)):
             if i is None:
                 out_l.append(n[j])
                 continue
-            r = _blend(o[i], n[j], on[i], nn[j], path + "[]", keys)
+            r = _blend(o[i], n[j], on[i], nn[j], path + "[]", keys, memo)
             if r is not _MISSING:
                 out_l.append(r)
         return out_l
@@ -476,16 +603,29 @@ def _same(a: Any, b: Any) -> bool:
 def _eq(a: Any, b: Any) -> bool:
     """Deep equality that also compares types (sme-sim-common#32): ``1``, ``1.0`` and ``True`` differ, at any depth
     (``==`` treats them as equal, so a change of type alone would not be written back). Mapping keys are compared
-    type-aware too; a NaN equals a NaN."""
+    type-aware too; a NaN equals a NaN.
+
+    Self-referencing data (a YAML alias to an enclosing anchor) is compared without endless recursion: a pair of
+    containers already under comparison is taken as equal where it recurs (any real difference still makes the
+    outer comparison fail), and pairs already compared are not compared again (shared anchors)."""
+    return _eq_in(a, b, set())
+
+
+def _eq_in(a: Any, b: Any, seen: set) -> bool:
     if type(a) is not type(b):
         return False
+    if isinstance(a, (dict, list, tuple)):
+        pair = (id(a), id(b))
+        if pair in seen:
+            return True
+        seen.add(pair)
     if isinstance(a, dict):
         if len(a) != len(b):
             return False
         bm = {(type(k), k): v for k, v in b.items()}
-        return all((type(k), k) in bm and _eq(v, bm[(type(k), k)]) for k, v in a.items())
+        return all((type(k), k) in bm and _eq_in(v, bm[(type(k), k)], seen) for k, v in a.items())
     if isinstance(a, (list, tuple)):
-        return len(a) == len(b) and all(_eq(x, y) for x, y in zip(a, b))
+        return len(a) == len(b) and all(_eq_in(x, y, seen) for x, y in zip(a, b))
     if isinstance(a, float) and a != a:
         return b != b
     return bool(a == b)
@@ -507,7 +647,12 @@ def _donor_items(donor: Optional[str]) -> List[Tuple[Any, str]]:
     except Exception:  # noqa: BLE001 - not YAML: no donor
         return []
 
+    seen: set = set()
+
     def walk(n: Optional[Node]) -> None:
+        if n is None or id(n) in seen:  # an alias node is the anchored node again (maybe an enclosing one)
+            return
+        seen.add(id(n))
         if isinstance(n, MappingNode):
             for _k, v in n.value:
                 walk(v)
@@ -554,6 +699,9 @@ class _Merger:
         self.indent = 2
         self.indentless = True
         self.donor = donor or []
+        # node id -> the new value it is merged to: an alias is the anchored node again (shared anchor, or an
+        # enclosing one for self-referencing data); it is edited once, and only while all its uses agree
+        self.merged: Dict[int, Any] = {}
 
     # ---- driver
 
@@ -577,7 +725,12 @@ class _Merger:
         indents: Dict[int, int] = {}
         seq_votes = [0, 0]  # [indentless, indented]
 
+        seen: set = set()
+
         def walk(n: Node) -> None:
+            if id(n) in seen:  # an alias node is the anchored node again (maybe an enclosing one)
+                return
+            seen.add(id(n))
             if isinstance(n, MappingNode):
                 for k, v in n.value:
                     if not n.flow_style and isinstance(v, MappingNode) and not v.flow_style and v.value:
@@ -665,7 +818,12 @@ class _Merger:
             return max(line, node.start_mark.line)
         if isinstance(node, MappingNode):
             k, v = node.value[-1]
+            if v.start_mark.index < k.end_mark.index:  # an alias (``key: *name``): the anchored node is elsewhere
+                return k.start_mark.line
             return max(k.start_mark.line, self._last_line(v))
+        if node.value[-1].start_mark.index < node.start_mark.index:  # last item is an alias: end of the sequence
+            m = node.end_mark
+            return max(m.line if m.column > 0 else m.line - 1, node.start_mark.line)
         return self._last_line(node.value[-1])
 
     @staticmethod
@@ -699,9 +857,24 @@ class _Merger:
 
     # ---- contexts: how to rewrite a node as a whole
 
+    def _alias_end(self, at: int) -> Optional[int]:
+        """End of the alias token (``*name``) that follows ``at`` (after ``:`` / ``-`` and blanks), else ``None``."""
+        while at < len(self.text) and self.text[at] in " \t:-":
+            at += 1
+        m = _ALIAS.match(self.text, at)
+        return m.end() if m else None
+
     def _entry_ctx(self, k: Node, v: Node) -> Callable[[Any], None]:
         def replace(value: Any) -> None:
             col = k.start_mark.column
+            if v.start_mark.index < k.end_mark.index:  # an alias: write the value in place of the ``*name`` token
+                end = self._alias_end(k.end_mark.index)
+                if end is None:
+                    raise _Fallback()
+                block = self._block({_KEY_MARK: value}).rstrip("\n")
+                block = block.replace(_KEY_MARK, self.text[k.start_mark.index:k.end_mark.index], 1)
+                self._edit(k.start_mark.index, end, self._indented(block, col, first=False))
+                return
             end_line = self._trail_end(self._last_line(v), col)
             block = self._block({_KEY_MARK: value})
             block = block.replace(_KEY_MARK, self.text[k.start_mark.index:k.end_mark.index], 1)
@@ -715,6 +888,12 @@ class _Merger:
 
         def replace(value: Any) -> None:
             col = self._col(dash)
+            if item.start_mark.index < dash:  # an alias: write the value in place of the ``*name`` token
+                end = self._alias_end(dash)
+                if end is None:
+                    raise _Fallback()
+                self._edit(dash, end, self._indented(self._block([value]).rstrip("\n"), col, first=False))
+                return
             end_line = self._trail_end(self._last_line(item), col)
             self._edit(dash, self.starts[end_line + 1], self._indented(self._block([value]), col, first=False))
         return replace
@@ -733,9 +912,26 @@ class _Merger:
 
     # ---- merge
 
-    def _merge(self, node: Node, old: Any, new: Any, path: str, ctx: Optional[Callable[[Any], None]]) -> None:
+    def _merge(self, node: Node, old: Any, new: Any, path: str, ctx: Optional[Callable[[Any], None]],
+               at: Optional[int] = None) -> None:
+        """Edit the text of ``node`` from ``old`` to ``new``. ``at``: where this use of the node is written (after
+        its key / dash); a node that starts before it is an alias (``*name``) of a node anchored earlier: it is never
+        edited through the alias. If the anchored node is (being) edited to the same value nothing is left to do;
+        otherwise the alias token is replaced by the value (``ctx``)."""
         if _eq(old, new):
             return
+        if at is not None and node.start_mark.index < at:
+            if _eq(self.merged.get(id(node), old), new):
+                return
+            if ctx is None:
+                raise _Fallback()
+            ctx(new)
+            return
+        if id(node) in self.merged:
+            if _eq(self.merged[id(node)], new):
+                return  # the same anchored text, already being edited to this value
+            raise _Fallback()  # the uses of a shared anchor diverge: the text cannot express that in place
+        self.merged[id(node)] = new
 
         def rewrite(value: Any) -> None:
             if ctx is None:
@@ -752,7 +948,8 @@ class _Merger:
                         and self.text[close:close + 1] == "}"):
                     fctx = self._flow_ctx(node, ctx)
                     for key, k, v in pairs:
-                        self._merge(v, old[key], new[key], _join(path, key), self._scalar_or(v, fctx, new))
+                        self._merge(v, old[key], new[key], _join(path, key), self._scalar_or(v, fctx, new),
+                                    k.end_mark.index)
                     if added:  # append before the closing brace: {a: 1} -> {a: 1, b: 2}
                         j = close
                         while j > node.start_mark.index + 1 and self.text[j - 1] in " \t":
@@ -768,8 +965,10 @@ class _Merger:
             if node.flow_style:
                 fctx = self._flow_ctx(node, ctx)
                 if len(old) == len(new) == len(node.value) and _align(path, old, new, self.keys) == list(range(len(new))):
+                    prev = node.start_mark.index + 1
                     for it, o, n in zip(node.value, old, new):
-                        self._merge(it, o, n, path + "[]", self._scalar_or(it, fctx, new))
+                        self._merge(it, o, n, path + "[]", self._scalar_or(it, fctx, new), prev)
+                        prev = max(prev, it.end_mark.index)
                 else:
                     fctx(new)
                 return
@@ -834,7 +1033,7 @@ class _Merger:
             self._edit(start, end, "")
         for key, k, v in pairs:
             if key in new:
-                self._merge(v, old[key], new[key], _join(path, key), self._entry_ctx(k, v))
+                self._merge(v, old[key], new[key], _join(path, key), self._entry_ctx(k, v), k.end_mark.index)
         added = {key: val for key, val in new.items() if key not in old}
         if added:
             _key, k, v = pairs[-1]
@@ -877,7 +1076,7 @@ class _Merger:
         at = first_of(0)
         for j, i in enumerate(pairs):
             if i in stay:
-                self._merge(items[i], old[i], new[j], item_path, self._item_ctx(items[i]))
+                self._merge(items[i], old[i], new[j], item_path, self._item_ctx(items[i]), dashes[i])
                 at = end_of(i)
                 continue
             if j in moved:
@@ -905,6 +1104,13 @@ class _Merger:
         if any(ln.strip() and self._indent_of(ln) < col for ln in lines):
             return None
         frag = "".join(ln[col:] if ln.strip() else ln for ln in lines)
+        if item.start_mark.index < dash:  # an alias item: its value replaces the ``*name`` token
+            end = self._alias_end(dash)
+            if end is None:
+                return None
+            at, stop = dash - self.starts[first] - col, end - self.starts[first] - col
+            value = self._indented(self._block([new]).rstrip("\n"), 0, first=True)
+            return self._indented(frag[:at] + value + frag[stop:], col, first=True)
         if not _eq(old, new):
             sub = _Merger(frag, self.keys, self.donor)
             sub.indent, sub.indentless = self.indent, self.indentless

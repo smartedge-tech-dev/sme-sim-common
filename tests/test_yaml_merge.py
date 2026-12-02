@@ -509,3 +509,72 @@ def test_renamed_identity_key_keeps_item_text():  # sme-sim-common#33 case 3
     # one item gone, a new one somewhere else: not a rename
     out = merge_yaml_text(base, {"objects": [{"name": "AV2", "unit": 2}, {"name": "AV3", "unit": 3}]})
     assert "AV1" not in out and "# analog value 1" not in out and out.startswith("objects:\n  - name: AV2\n")
+
+
+_OBJS = ("objects:\n  # c1\n  - name: AV1  # m1\n    unit: 1\n    kind: a\n"
+         "  # c2\n  - name: AV2  # m2\n    unit: 2\n    kind: b\n")
+
+
+def _av(name, unit, kind):
+    return {"name": name, "unit": unit, "kind": kind}
+
+
+def test_renamed_item_paired_by_similarity():  # sme-sim-common#33: rename + insert / remove / move
+    new = {"objects": [_av("AV1x", 1, "a"), _av("NEW", 9, "z"), _av("AV2", 2, "b")]}
+    out = merge_yaml_text(_OBJS, new)
+    assert _typed_eq(yaml.safe_load(out), new)
+    assert out.startswith("objects:\n  # c1\n  - name: AV1x  # m1\n    unit: 1\n") and "# c2\n  - name: AV2  # m2" in out
+    new = {"objects": [_av("AV2x", 2, "b")]}  # rename + remove
+    assert merge_yaml_text(_OBJS, new) == "objects:\n  # c2\n  - name: AV2x  # m2\n    unit: 2\n    kind: b\n"
+    base = _OBJS + "  - name: AV3\n    unit: 3\n    kind: c\n"
+    new = {"objects": [_av("AV3", 3, "c"), _av("AV1", 1, "a"), _av("AV2x", 2, "b")]}  # rename + move
+    out = merge_yaml_text(base, new)
+    assert _typed_eq(yaml.safe_load(out), new) and "  # c2\n  - name: AV2x  # m2\n" in out and "# c1" in out
+    # registered key; half of the other keys equal is not enough: a remove + an insert
+    new = {"objects": [_av("Z", 1, "q"), _av("NEW", 9, "z"), _av("AV2", 2, "b")]}
+    out = merge_yaml_text(_OBJS, new, {"objects": "name"})
+    assert "# m1" not in out and "# c1" not in out and "# m2" in out
+
+
+def test_duplicated_identity_keys_match_unique_ones_by_identity():  # sme-sim-common#33
+    base = ("objects:\n  # first\n  - name: A\n    unit: 1\n    kind: x\n  # second\n  - name: A\n    unit: 2\n"
+            "    kind: y\n  # bee\n  - name: B  # b\n    unit: 3\n    kind: z\n")
+    new = {"objects": [_av("B", 4, "z"), _av("A", 1, "x"), _av("A", 5, "y")]}
+    out = merge_yaml_text(base, new)
+    assert out == ("objects:\n  # bee\n  - name: B  # b\n    unit: 4\n    kind: z\n  # first\n  - name: A\n"
+                   "    unit: 1\n    kind: x\n  # second\n  - name: A\n    unit: 5\n    kind: y\n")
+    # the duplicated ones are matched by similarity: the second A edited, the first renamed
+    new = {"objects": [_av("R", 1, "x"), _av("A", 9, "y"), _av("B", 3, "z")]}
+    out = merge_yaml_text(base, new)
+    assert _typed_eq(yaml.safe_load(out), new)
+    assert "  # first\n  - name: R\n" in out and "  # second\n  - name: A\n    unit: 9\n" in out
+
+
+def test_equal_values_keep_their_order():  # sme-sim-common#33
+    base = "xs:\n  - 1  # one-a\n  - 2\n  - 1  # one-b\n"
+    assert merge_yaml_text(base, {"xs": [2, 1, 1]}) == "xs:\n  - 2\n  - 1  # one-a\n  - 1  # one-b\n"
+    assert merge_yaml_text(base, {"xs": [1, 1, 2]}) == "xs:\n  - 1  # one-a\n  - 1  # one-b\n  - 2\n"
+    assert merge_yaml_text(base, {"xs": [1, 3, 2, 1]}) == "xs:\n  - 1  # one-a\n  - 3\n  - 2\n  - 1  # one-b\n"
+    base = "xs:\n  - 1  # one-a\n  - 9\n  - 1  # one-b\n"
+    assert merge_yaml_text(base, {"xs": [9, 1, 1]}) == "xs:\n  - 9\n  - 1  # one-a\n  - 1  # one-b\n"
+
+
+def test_self_referencing_and_shared_anchors():  # sme-sim-common#33: recursion guard
+    from sme_sim_common.yaml_merge import _eq
+    cyc = "a: &a\n  x: 1\n  self: *a\nb: 2  # bee\n"
+    d1, d2 = yaml.safe_load(cyc), yaml.safe_load(cyc)
+    assert _eq(d1, d2) and merge_yaml_text(cyc, d2) == cyc
+    d2["b"] = 3
+    assert not _eq(d1, d2) and merge_yaml_text(cyc, d2) == "a: &a\n  x: 1\n  self: *a\nb: 3  # bee\n"
+    d2 = yaml.safe_load(cyc)
+    d2["a"]["x"] = 5
+    out = merge_yaml_text(cyc, d2)
+    assert out == "a: &a\n  x: 5\n  self: *a\nb: 2  # bee\n" and _eq(yaml.safe_load(out), d2)
+    assert merge_yaml_text(cyc, d2, mask="***") == out
+    shared = "base: &b\n  port: 1  # p\nx: *b\nl:\n  - *b\ny: 2  # why\n"
+    same = {"base": {"port": 7}, "x": {"port": 7}, "l": [{"port": 7}], "y": 2}
+    out = merge_yaml_text(shared, same)  # a changed block list with an alias item is rewritten as a whole
+    assert out == "base: &b\n  port: 7  # p\nx: *b\nl:\n- port: 7\ny: 2  # why\n"
+    apart = {"base": {"port": 1}, "x": {"port": 7}, "l": [{"port": 8}], "y": 2}
+    out = merge_yaml_text(shared, apart)
+    assert _typed_eq(yaml.safe_load(out), apart) and "# p" in out and "# why" in out
