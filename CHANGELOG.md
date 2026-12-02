@@ -6,6 +6,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-02
+
+### Fixed
+- Device add / delete / duplicate / config edit and their undo no longer reset a paused simulation or a changed
+  `time_scale` to the defaults (running, x1) when the config file has no `simulation:` block (#17). `set_running`
+  edits `config.simulation` in place, so `apply_devices`' `model_dump(exclude_unset=True)` dropped the block; it is
+  now dumped from `config.simulation` itself. Affects every product with a `simulation` config section (BaseEngine
+  products and sme-bacnet-sim); present since 1.3.
+- Undoing an import keeps the current run / pause state and `time_scale` (the restored text itself is unchanged).
+
 ## [1.4.0] - 2026-12-02
 
 ### Added
