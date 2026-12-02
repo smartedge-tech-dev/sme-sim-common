@@ -4,7 +4,7 @@ All notable changes to sme-sim-common are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [2.0.0rc1] - 2026-12-02
 
 Major version: products' released versions depend on `sme-sim-common<2`, so they never pick up this release.
 Products now pin the exact common version (`==X.Y.Z`; release candidates first, `==X.Y.ZrcN`).
@@ -94,6 +94,9 @@ Products now pin the exact common version (`==X.Y.Z`; release candidates first, 
 - An error of `behavior_targets_hook` is 404 (`KeyError`) or 400 (others) instead of 500 (#45).
 - `TokenAuthMiddleware` accepts non-ASCII Bearer tokens (raw header bytes compared, like cookie / query) (#46).
 - Unknown behavior / template parameter errors carry a did-you-mean hint (#48).
+- `merge_yaml_text` edits flow mappings / flow sequences entry by entry (delete, insert, change, reorder),
+  keeping brackets, spacing, quoting, comments and anchors (also `<<:`, `? key`, alias keys), instead of re-dumping
+  the whole flow node (#50).
 
 ### Product integration
 - Pin `sme-sim-common==2.0.0rc1` for acceptance, then `==2.0.0`.
