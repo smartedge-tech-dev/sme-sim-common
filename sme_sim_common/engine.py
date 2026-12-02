@@ -232,49 +232,76 @@ class BaseEngine(abc.ABC):
             base = self.__dict__.get("config_text") or ""
         if not base.strip() and self.config_path is not None and self.config_path.suffix.lower() == ".json":
             base = "{}\n"  # #29: no text yet for a .json file: render JSON, not YAML
-        data = self._clock_as_written(data, base)
+        data = self._clock_as_written(data, base, config)
         out = merge_yaml_text(base, data, self.yaml_identity_keys, mask=self.yaml_mask,
                               normalize=self.yaml_normalize, donor=donor)
         self._rendered_text = out  # reload() tells a re-rendered text from a user-provided one (#30)
         return out
 
-    def _clock_as_written(self, data: Any, base: str) -> Any:
+    def _clock_as_written(self, data: Any, base: str, config: Any = None) -> Any:
         """``data`` with the run-time clock (``simulation.running`` / ``time_scale`` changed by :meth:`set_running`)
         put back to what ``base`` says, or left out when ``base`` has none: the clock is mirrored into
         ``config.simulation`` so run / pause and the time scale survive device edits and undo (sme-sim-common#17),
         but it must not leak into the text on a re-render (sme-sim-common#30). A key whose config value differs
-        from the run-time value was set through the config on purpose and is written."""
+        from the run-time value was set through the config on purpose and is written, and so is every key
+        :meth:`clock_keys_to_write` (or :meth:`mark_clock_deliberate`) names for ``config``."""
         keys = self.__dict__.get("_clock_keys")
         if not keys:
             return data
-        marked = self.__dict__.get("_clock_marked") or ()
-        return clock_as_written(data, base, {k: getattr(self, k) for k in keys if k not in marked})
+        written = set(self.clock_keys_to_write(self.__dict__.get("config"), config) or ())
+        self._clock_written = written  # dropped from the record by the reload / config_changed that follows
+        return clock_as_written(data, base, {k: getattr(self, k) for k in keys if k not in written})
+
+    def clock_keys_to_write(self, old_config: Any, new_config: Any) -> set:
+        """Product interface (sme-sim-common#30): the ``simulation`` keys (``running`` / ``time_scale``) whose
+        value in ``new_config`` is written to ``config_text`` even when it equals the run-time value set by
+        :meth:`set_running`. Called on every re-render while such a run-time value exists (:meth:`config_changed`,
+        :meth:`reload` without text, device edits and imports of the web layer); ``old_config`` is the running
+        config (the same object as ``new_config`` for :meth:`config_changed`). Keys not returned are written only
+        when their value differs from the run-time one; otherwise they are taken for the run-time mirror and keep
+        the text's value.
+
+        Default: the keys marked with :meth:`mark_clock_deliberate`; for an import without text the web layer marks
+        those the imported config sets on its own ``simulation`` object (``model_fields_set``,
+        :func:`deliberate_clock_keys`). Override when your product changes simulation values itself or your import
+        hooks rebuild the simulation block (copy it without marking the fields as set), and return the keys set on
+        purpose ``| super().clock_keys_to_write(old_config, new_config)`` (keeps the marks)."""
+        return set(self.__dict__.get("_clock_marked") or ())
 
     def mark_clock_deliberate(self, keys: Any) -> None:
-        """The next re-render writes these ``simulation`` keys as the config has them even when they equal the
-        run-time value (a deliberate structured change, sme-sim-common#30), and the next :meth:`reload` /
-        :meth:`config_changed` drops them from the run-time record. Call before that reload / config_changed."""
+        """Call-site alternative to overriding :meth:`clock_keys_to_write` (kept for compatibility; read by its
+        default): the next re-render also writes these ``simulation`` keys, and the next :meth:`reload` / :meth:`config_changed` drops
+        them from the run-time record (sme-sim-common#30). Call before that reload / config_changed."""
         self.__dict__["_clock_marked"] = set(keys)
 
     def _forget_clock_keys(self, text: Optional[str]) -> None:
         """Reset the record of :meth:`set_running` after the config was replaced (sme-sim-common#30): all of it when
         ``text`` is a user-provided text (``PUT /api/config``, an import or undo restoring a text: its clock is the
-        file's), else the keys the new config sets to something other than the run-time value (a deliberate
-        structured change, written by :meth:`render_config_text`). Call before :meth:`_sync_simulation`."""
-        marked = self.__dict__.pop("_clock_marked", None) or ()
+        file's), else the keys the re-render wrote on purpose (:meth:`clock_keys_to_write`) and those the new config
+        sets to something other than the run-time value. Call before :meth:`_sync_simulation`."""
+        self.__dict__.pop("_clock_marked", None)
+        written = self.__dict__.pop("_clock_written", None) or ()
+        rendered = self.__dict__.pop("_rendered_text", None)
         keys = self.__dict__.get("_clock_keys")
         if not keys:
             return
-        for k in marked:  # written on purpose: the text now holds them
-            keys.discard(k)
-        rendered = self.__dict__.pop("_rendered_text", None)
         if text is not None and text != rendered:
             keys.clear()
             return
+        for k in written:  # written on purpose: the text now holds them
+            keys.discard(k)
         sim = getattr(self.config, "simulation", None)
         for k in list(keys):
             if sim is None or getattr(sim, k, None) != getattr(self, k):
                 keys.discard(k)
+
+    def locate_import_error(self, filename: str, located_error: Any) -> Optional[tuple]:
+        """Product interface (sme-sim-common#39): ``(row, column)`` in the uploaded file ``filename`` of an error of
+        an imported configuration that cannot be applied (a :class:`~sme_sim_common.config_errors.LocatedError`
+        with ``path`` / ``line``), or ``None``. Used by ``POST /api/config/import`` when ``make_base_app`` gets no
+        ``import_locate``. Override when your import hooks know which row / cell produced a config path. Default:
+        ``None`` (the error keeps ``sheet`` = file name, no row / column)."""
+        return None
 
     def _install(self, state: Any) -> None:
         self.state = state
@@ -408,8 +435,10 @@ class BaseEngine(abc.ABC):
                 self.config = old_config
                 self.log_event("error", f"reload failed, previous configuration kept: {e}")
                 raise
+            # rendered before the swap: clock_keys_to_write gets (running config, new config)
+            new_text = text if text is not None else self.render_config_text(config)
             self.config = config
-            self.config_text = text if text is not None else self.render_config_text(config)
+            self.config_text = new_text
             self._forget_clock_keys(text)
             self._sync_simulation()
         self.log_event("config", "configuration reloaded")

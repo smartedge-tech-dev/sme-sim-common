@@ -200,3 +200,55 @@ def test_import_clock_equal_to_the_run_time_value_is_written(plain):
         assert _keys(eng) == set()
         assert c.post("/api/devices", json={"name": "y"}).status_code == 200  # a later edit keeps them
         assert _sim_block(eng.config_text) == {"running": False, "time_scale": 5}
+
+
+class _ProductClockEngine(Engine):
+    """A product deciding itself which clock keys it changed on purpose (#30 product interface)."""
+
+    product_keys = set()
+
+    def clock_keys_to_write(self, old_config, new_config):
+        return set(self.product_keys) | super().clock_keys_to_write(old_config, new_config)
+
+
+@pytest.mark.parametrize("override", [False, True], ids=["default", "override"])
+def test_product_clock_keys_to_write(override):
+    # #30: a product setting simulation.running in place to the run-time value: written only when its
+    # clock_keys_to_write names the key; the default keeps it as the run-time mirror (text unchanged)
+    eng = _ProductClockEngine(parse_text(WITH_SIM, Config), config_text=WITH_SIM)
+    c = TestClient(make_base_app(eng, manage_engine=False))
+    assert c.post("/api/simulation", json={"running": False, "time_scale": 5}).status_code == 200
+    eng.product_keys = {"running"} if override else set()
+    eng.config.simulation.running = False
+    eng.config_changed()
+    want = {"tick_seconds": 0.1, "running": False} if override else {"tick_seconds": 0.1}
+    assert _sim_block(eng.config_text) == want
+    assert _keys(eng) == ({"time_scale"} if override else {"running", "time_scale"})
+    # a later device edit keeps what was decided
+    assert c.post("/api/devices", json={"name": "c", "unit": 3}).status_code == 200
+    assert _sim_block(eng.config_text) == want
+
+
+def test_product_clock_keys_for_a_reload_without_text_and_the_merge_fallback():
+    # #30: an import-like reload whose simulation block was rebuilt without fields set: the override gets
+    # (running config, new config) and its keys are written, also through web.py's merge fallback
+    seen = []
+
+    class Eng(_ProductClockEngine):
+        def clock_keys_to_write(self, old_config, new_config):
+            seen.append((old_config is self.config, new_config is not self.config))
+            return {"time_scale"}
+
+    eng = Eng(parse_text(NO_SIM, Config), config_text=NO_SIM)
+    eng.set_running(False, 5)
+    new = parse_text(NEW, Config)
+    new.simulation = type(eng.config.simulation).model_construct(running=False, time_scale=5.0)
+    import asyncio
+    asyncio.run(eng.reload(new))
+    assert seen and seen[-1] == (True, True)
+    assert _sim_block(eng.config_text) == {"time_scale": 5.0} and _keys(eng) == {"running"}
+    plain = _PlainEngine(Eng(parse_text(NO_SIM, Config), config_text=NO_SIM))
+    c = TestClient(make_base_app(plain, manage_engine=False))
+    assert c.post("/api/simulation", json={"running": False, "time_scale": 5}).status_code == 200
+    assert c.post("/api/devices", json={"name": "c", "unit": 3}).status_code == 200
+    assert _sim_block(plain._inner.config_text) == {"time_scale": 5.0}

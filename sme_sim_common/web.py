@@ -231,7 +231,8 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
       to ``xlsx``. ``import_locate(filename, located_error)`` (optional) maps an error of an imported
       configuration that cannot be applied (a :class:`~sme_sim_common.config_errors.LocatedError` with ``path`` /
       ``line``) to ``(row, column)`` of the uploaded file, or ``None``; it fills ``row`` / ``column`` of that
-      ``error_details`` item. ``POST /api/config/import`` exists when ``xlsx`` is on or ``import_hooks`` is given. A request
+      ``error_details`` item; without it the engine's ``locate_import_error`` method is used when it has one
+      (:meth:`~sme_sim_common.engine.BaseEngine.locate_import_error`). ``POST /api/config/import`` exists when ``xlsx`` is on or ``import_hooks`` is given. A request
       body larger than ``max_import_bytes`` (default :data:`MAX_IMPORT_BYTES`) is refused with 413 before it is
       parsed.
     * ``templates`` (needs ``templates=TemplateRegistry``): ``GET /api/templates``, ``POST /api/templates/reload``,
@@ -353,15 +354,20 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             if text is None:
                 x.line = x.column = None  # a regenerated text: its lines are not lines of the upload
             detail = x.to_row_error(filename)
-            if import_locate is not None:
+            if locate_import is not None:
                 try:
-                    found = import_locate(filename, x)
+                    found = locate_import(filename, x)
                 except Exception:  # noqa: BLE001 - a failing hook must not hide the error itself
                     found = None
                 if found:
                     detail.row, detail.column = found
             out.append(RowMessage(f"{filename}: {x.text()}", detail))
         return out
+
+    # #39: the import_locate parameter, else the engine's own locate_import_error (BaseEngine product interface)
+    locate_import = import_locate if import_locate is not None else getattr(engine, "locate_import_error", None)
+    if not callable(locate_import):
+        locate_import = None
 
     def save_target():  # read per request: save_config(path) may have moved the engine to a new file
         return config_path if config_path is not None else getattr(engine, "config_path", None)
@@ -427,8 +433,11 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
         keys = getattr(engine, "_clock_keys", None)
         if keys is None and hasattr(engine, "set_running"):
             keys = ("running", "time_scale")
-        # ``deliberate``: clock keys the new config sets on purpose (an import, see deliberate_clock_keys): written
-        runtime = {k: getattr(engine, k) for k in (keys or ()) if hasattr(engine, k) and k not in deliberate}
+        # keys set on purpose are written: ``deliberate`` (an import's own clock, see deliberate_clock_keys) and
+        # the engine's clock_keys_to_write(old, new) when it has one (product interface)
+        choose = getattr(engine, "clock_keys_to_write", None)
+        written = set(deliberate) | set((choose(engine.config, cfg) if callable(choose) else None) or ())
+        runtime = {k: getattr(engine, k) for k in (keys or ()) if hasattr(engine, k) and k not in written}
         data = clock_as_written(config_data(cfg), engine.config_text, runtime)
         return merge_yaml_text(engine.config_text, data, getattr(engine, "yaml_identity_keys", None),
                                mask=getattr(engine, "yaml_mask", None),
@@ -653,11 +662,12 @@ def make_base_app(engine, *, config_path: Optional[Union[str, Path]] = None,
             marked = deliberate_clock_keys(cfg, engine.config) if text is None else set()
             mark = getattr(engine, "mark_clock_deliberate", None)
             if marked and callable(mark):
-                mark(marked)  # #30: the import's own clock is written even when it equals the run-time value
+                mark(marked)  # #30: read by engine.clock_keys_to_write: the import's own clock is written
             try:
                 await engine.reload(cfg, text if text is not None else regen_text(cfg, deliberate=marked))
             except Exception as e:
-                engine.__dict__.pop("_clock_marked", None)
+                for k in ("_clock_marked", "_clock_written"):  # a failed import leaves no pending clock decision
+                    getattr(engine, "__dict__", {}).pop(k, None)
                 raise bad(400, "the imported configuration cannot be applied",
                           errors=apply_errors(e, first.filename or "", text, cfg)) from None
             if msgs:

@@ -148,3 +148,22 @@ def test_valid_configs_are_unaffected():
     assert parse_text(TEXT, Config).devices[1].name == "b"
     assert parse_text("", Config).devices == []
     assert parse_text(json.dumps({"devices": [{"name": "a"}]}), Config, fmt="json").devices[0].name == "a"
+
+
+class _LocatingEngine(Engine):
+    def locate_import_error(self, filename, located_error):  # #39 product interface
+        return (7, "unit") if located_error.path == "devices[boom]" else None
+
+
+def test_import_apply_failure_uses_the_engine_locate_method_without_a_param():
+    eng = _LocatingEngine(parse_text(TEXT, Config), config_text=TEXT)
+    c = TestClient(make_base_app(eng, manage_engine=False, config_model=Config, config_errors=HOOKS,
+                                 import_hooks=_boom_import("devices:\n  - name: boom\n")))
+    d = c.post("/api/config/import", files={"file": ("s.yaml", io.BytesIO(b"x"))}).json()["error_details"]
+    assert (d[0]["row"], d[0]["column"]) == (7, "unit")
+    # the make_base_app parameter still wins over the method
+    c = TestClient(make_base_app(eng, manage_engine=False, config_model=Config, config_errors=HOOKS,
+                                 import_hooks=_boom_import("devices:\n  - name: boom\n"),
+                                 import_locate=lambda f, e: (2, "name")))
+    d = c.post("/api/config/import", files={"file": ("s.yaml", io.BytesIO(b"x"))}).json()["error_details"]
+    assert (d[0]["row"], d[0]["column"]) == (2, "name")

@@ -152,6 +152,37 @@ All optional; products pass them instead of re-implementing the standard routes.
   name lists answer `{"points": [...]}` as before. `Shell.behaviorEditor({..., kinds: [...]})` limits the type
   list from the front end only (the backend list still decides on PUT).
 
+### Product interfaces
+
+What common cannot decide generically is a method common calls and the product overrides on its `BaseEngine`
+subclass, or a hook passed to `make_base_app`. Implement one only when the case applies; the defaults are generic.
+
+- `BaseEngine.dump_config(config)`: return a `dict` to control what a re-render writes (merged keeping the
+  layout) or a `str` to own the whole text (then keeping the run-time clock out of it is yours).
+- `BaseEngine.render_config_text(config, base=None, donor=None)`: override only when the text is not YAML /
+  JSON merged from config data; called for every re-render (`config_changed`, `reload` without text, device
+  edits, imports).
+- `BaseEngine.yaml_identity_keys`: list path -> identity key(s) when list items are keyed by something other
+  than `name` / `id`.
+- `BaseEngine.yaml_mask`: placeholder of masked secrets, so a masked value is never written back.
+- `BaseEngine.yaml_normalize(data)`: when coerced values or spelled-out defaults must not count as changes.
+- `BaseEngine.clock_keys_to_write(old_config, new_config) -> set`: when your product changes
+  `simulation.running` / `time_scale` itself or your import hooks rebuild the simulation block: return the keys
+  set on purpose (`| super()...`), so they are written even when equal to the run-time value (#30).
+  `mark_clock_deliberate(keys)` before the re-render still works as a call-site alternative.
+- `BaseEngine.locate_import_error(filename, located_error) -> (row, column) | None`: when your importer knows
+  which row / column of the uploaded file produced a config path (#39); `make_base_app(import_locate=...)` takes
+  precedence when given.
+- `BaseEngine.is_dirty()`: when "differs from the saved file" needs another comparison (e.g. masked secrets).
+- `make_base_app(behavior_targets_hook=...)`: which points of a device take a behavior, and which types (see
+  Extension points).
+- `make_base_app(config_errors={"locate", "hints", "extra"})`: model-level errors without a `loc`, product
+  hints, and further checks of config data (see Config text errors).
+- `make_base_app(device_capture_hook=..., device_restore_hook=...)`: run-time state of a device (simulated
+  values ...) to carry over a delete / undo, since the reload resets it.
+- `make_base_app(import_hooks=..., create_hook=..., duplicate_hook=..., simulation_hook=...)`: non-Excel
+  importers, completing new / duplicated devices, extra `POST /api/simulation` fields (see Extension points).
+
 ### Config write-back
 
 Write the result of these with `atomic_write_text`; both keep the comments outside the part they change and
