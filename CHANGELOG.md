@@ -4,9 +4,13 @@ All notable changes to sme-sim-common are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [2.0.1rc1] - 2026-12-03
 
 ### Changed
+- Copyright holder is `smartedge-tech.com` (#62): the shell copyright line (footer and About,
+  `shell.footer.copyright`, en / ja / zh-CN) defaults to `© {year} smartedge-tech.com · {license} License ·
+  v{version}` instead of `© {year} {product} contributors · ...`; `LICENSE` and `templates/LICENSE` read
+  `Copyright (c) 2026 smartedge-tech.com`. `Shell.init({copyright})` still overrides the line.
 - Package license metadata uses the SPDX form (`license = "MIT"`, `license-files = ["LICENSE"]`, no license
   classifier; build requires `setuptools>=77`); the wheel carries `License-Expression: MIT`. Same change in
   `templates/pyproject.toml`.
@@ -17,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `THIRD-PARTY-NOTICES`, `release.yml` attaches `THIRD-PARTY-NOTICES` to the GitHub Release, and the
   `docs/{en,ja,zh}/license.md` pages.
 - PyInstaller hook bundles sme-sim-common's own metadata (`copy_metadata`), so its LICENSE is inside the exe.
+
+### Product integration
+- Pin `sme-sim-common==2.0.1rc1`. A product that overrides `Shell.init({copyright})` only to name
+  `smartedge-tech.com` can drop the override; tests asserting `contributors` in the footer need updating.
 
 ## [2.0.0] - 2026-12-02
 
