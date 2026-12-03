@@ -15,6 +15,9 @@ datas = [
     (os.path.join(root, "{{import_name}}", "static"), "{{import_name}}/static"),
     # Optional demo config, if __main__ resolves configs/ relative to the package's parent directory:
     # (os.path.join(root, "configs", "demo.yaml"), "configs"),
+    # License files beside the exe's bundled data (see CHECKLIST.md section 4 for THIRD-PARTY-NOTICES)
+    (os.path.join(root, "LICENSE"), "."),
+    (os.path.join(root, "THIRD-PARTY-NOTICES"), "."),
 ]
 # Protocol library data files, if any, e.g.:
 # datas += collect_data_files("bacpypes3")

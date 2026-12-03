@@ -4,6 +4,20 @@ All notable changes to sme-sim-common are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+- Package license metadata uses the SPDX form (`license = "MIT"`, `license-files = ["LICENSE"]`, no license
+  classifier; build requires `setuptools>=77`); the wheel carries `License-Expression: MIT`. Same change in
+  `templates/pyproject.toml`.
+
+### Added
+- Templates: guidance and wiring for `THIRD-PARTY-NOTICES` in product executables: `CHECKLIST.md` (generate it
+  from the build venv with pip-licenses, plus the Python / PyInstaller entries), the spec bundles `LICENSE` and
+  `THIRD-PARTY-NOTICES`, `release.yml` attaches `THIRD-PARTY-NOTICES` to the GitHub Release, and the
+  `docs/{en,ja,zh}/license.md` pages.
+- PyInstaller hook bundles sme-sim-common's own metadata (`copy_metadata`), so its LICENSE is inside the exe.
+
 ## [2.0.0] - 2026-12-02
 
 Major version: products' released versions depend on `sme-sim-common<2`, so they never pick up this release.

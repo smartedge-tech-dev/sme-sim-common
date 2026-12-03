@@ -1,4 +1,6 @@
 # Release on a v* tag: Windows onefile exe + GitHub Release (notes from CHANGELOG.md) + PyPI.
+# THIRD-PARTY-NOTICES (repo root, committed) is bundled into the exe by the spec and attached to the
+# release next to the exe (see sme-sim-common templates/CHECKLIST.md section 4).
 # PyPI trusted publishing trusts exactly this workflow file name (release.yml) and the
 # environment name (pypi). Keep both names, and register them on PyPI before the first tag
 # (see sme-sim-common templates/CHECKLIST.md).
@@ -41,7 +43,9 @@ jobs:
           fi
       - uses: softprops/action-gh-release@v2
         with:
-          files: dist/{{dist_name}}-*-windows.exe
+          files: |
+            dist/{{dist_name}}-*-windows.exe
+            THIRD-PARTY-NOTICES
           body_path: ${{ steps.notes.outputs.found == 'true' && 'release-notes.md' || '' }}
           generate_release_notes: ${{ steps.notes.outputs.found != 'true' }}
 

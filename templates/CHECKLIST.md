@@ -68,6 +68,22 @@ Placeholders (replace all of them, then `grep -rn "{{" .` must find nothing exce
       sme-sim-common PyInstaller hook automatically.
 - [ ] `pyinstaller packaging/<dist_name>.spec --noconfirm` → run `dist/<dist_name>.exe`, open the UI, check
       the header, About dialog (shows the common library version), theme and the three languages.
+- [ ] `THIRD-PARTY-NOTICES` at the repo root (committed, plain text) lists every third-party component the
+      exe bundles, with its license, as sme-ocpp-sim does. Generate it from the **build venv** (the one that
+      ran `pip install . pyinstaller`), not from a dev venv with test extras:
+
+      ```bash
+      pip install pip-licenses
+      pip-licenses --from=mixed --with-urls --with-license-file --no-license-path         --ignore-packages <dist_name> pip-licenses prettytable wcwidth         --format=plain-vertical > THIRD-PARTY-NOTICES
+      ```
+
+      Then add by hand: a header naming the product and its MIT license (see `LICENSE`), the **Python**
+      runtime (PSF-2.0, bundled in the exe), **PyInstaller** (GPL-2.0-or-later with the bootloader
+      exception, exe only), any bundled data files with their own license, and dev-only packages under
+      "Not distributed". Regenerate it whenever a dependency is added, removed or upgraded.
+- [ ] The spec ships `LICENSE` and `THIRD-PARTY-NOTICES` inside the exe (`datas`, destination `.`);
+      sme-sim-common's own LICENSE comes with its dist-info through the hook. `release.yml` attaches
+      `THIRD-PARTY-NOTICES` to the GitHub Release next to the exe.
 
 ## 5. Release / PyPI trusted publishing
 
