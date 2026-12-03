@@ -68,22 +68,36 @@ Placeholders (replace all of them, then `grep -rn "{{" .` must find nothing exce
       sme-sim-common PyInstaller hook automatically.
 - [ ] `pyinstaller packaging/<dist_name>.spec --noconfirm` → run `dist/<dist_name>.exe`, open the UI, check
       the header, About dialog (shows the common library version), theme and the three languages.
-- [ ] `THIRD-PARTY-NOTICES` at the repo root (committed, plain text) lists every third-party component the
-      exe bundles, with its license, as sme-ocpp-sim does. Generate it from the **build venv** (the one that
-      ran `pip install . pyinstaller`), not from a dev venv with test extras:
+- [ ] License files follow the two-file model (as sme-modbus-sim does):
+      - `THIRD-PARTY-NOTICES` at the repo root: committed, **hand-written** summary. Start from
+        `templates/THIRD-PARTY-NOTICES`: what each distribution (wheel / exe / Docker image) contains, the
+        runtime dependency table, vendored data with its own license, CPython (PSF-2.0, its LICENSE.txt
+        covers OpenSSL / libffi / ... of the Windows build), the PyInstaller bootloader exception, and the
+        Docker base image source note (if the product ships an image). Refresh the table when a
+        dependency is added or removed.
+      - `THIRD-PARTY-LICENSES.txt`: **generated at build time**, never committed (keep `build/` in `.gitignore`).
+        Full license texts of the product and its requirement closure in the build environment (every
+        license file in the `.dist-info`, including `licenses/` and `sboms/`), `--extra-dist` tools that
+        embed code (the PyInstaller bootloader) and the CPython `LICENSE.txt` of the build interpreter.
+        Generated separately for the exe and for the Docker image (the dependency set differs per platform):
 
       ```bash
-      pip install pip-licenses
-      pip-licenses --from=mixed --with-urls --with-license-file --no-license-path         --ignore-packages <dist_name> pip-licenses prettytable wcwidth         --format=plain-vertical > THIRD-PARTY-NOTICES
+      python -m sme_sim_common.third_party_licenses --dist <dist_name> --extra-dist pyinstaller \
+          -o build/third-party/THIRD-PARTY-LICENSES.txt
       ```
 
-      Then add by hand: a header naming the product and its MIT license (see `LICENSE`), the **Python**
-      runtime (PSF-2.0, bundled in the exe), **PyInstaller** (GPL-2.0-or-later with the bootloader
-      exception, exe only), any bundled data files with their own license, and dev-only packages under
-      "Not distributed". Regenerate it whenever a dependency is added, removed or upgraded.
-- [ ] The spec ships `LICENSE` and `THIRD-PARTY-NOTICES` inside the exe (`datas`, destination `.`);
-      sme-sim-common's own LICENSE comes with its dist-info through the hook. `release.yml` attaches
-      `THIRD-PARTY-NOTICES` to the GitHub Release next to the exe.
+      Options: `-r requirements.txt` (closure of a requirements file instead of / besides `--dist`),
+      `--prefix DIR` (also look in a `pip install --prefix DIR` tree, Docker builder stage),
+      `--include "TITLE=path/to/LICENSE"` (vendored data, own section first), `--exclude NAME`,
+      `--fallback-dir DIR` (`DIR/<name>.txt` for a dependency whose wheel ships no license file),
+      `--name "<display name>"`. Without `--dist` / `-r` it lists every installed distribution.
+- [ ] The spec regenerates `THIRD-PARTY-LICENSES.txt` on every build and ships `LICENSE`,
+      `THIRD-PARTY-NOTICES` and `THIRD-PARTY-LICENSES.txt` inside the exe (`datas`, destination `.`).
+      `release.yml` generates it before pyinstaller and attaches `LICENSE`, `THIRD-PARTY-NOTICES` and
+      `<dist_name>-<tag>-THIRD-PARTY-LICENSES-windows.txt` to the GitHub Release next to the exe.
+- [ ] Docker image (if any): the builder stage generates the file for its own architecture with
+      `-r requirements.txt --prefix /install` and the final stage copies `LICENSE`, `THIRD-PARTY-NOTICES`
+      and `THIRD-PARTY-LICENSES.txt` to `/app` (snippet in the commented `docker` job of `release.yml`).
 
 ## 5. Release / PyPI trusted publishing
 

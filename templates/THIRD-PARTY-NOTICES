@@ -1,0 +1,77 @@
+THIRD-PARTY NOTICES for {{display_name}}
+=======================================
+
+{{display_name}} is Copyright (c) 2026 smartedge-tech.com and is licensed under the MIT License (see LICENSE).
+It includes, or is distributed together with, the third-party components listed below. Each component
+remains under its own license. None of them is licensed under the GPL or LGPL, except the PyInstaller
+bootloader (GPL-2.0 with the bootloader exception, see below) and system packages of the Docker base image
+(see "Docker image"; delete that section if the product ships no image).
+
+The full license texts (with each component's copyright lines, vendored licenses and SBOMs) are in
+THIRD-PARTY-LICENSES.txt, which is generated with `python -m sme_sim_common.third_party_licenses` for each
+distribution when it is built:
+
+  - Windows exe:   bundled inside the exe (next to LICENSE and this file) and attached to the GitHub Release
+                   as {{dist_name}}-<version>-THIRD-PARTY-LICENSES-windows.txt
+  - Docker image:  /app/LICENSE, /app/THIRD-PARTY-NOTICES, /app/THIRD-PARTY-LICENSES.txt
+  - pip / PyPI:    the wheel and sdist carry LICENSE (and THIRD-PARTY-NOTICES if it is in license-files); the dependencies are
+                   installed by pip as separate packages, each with its own license files. Run
+                   `python -m sme_sim_common.third_party_licenses --dist {{dist_name}} -o THIRD-PARTY-LICENSES.txt`
+                   to collect them for your environment.
+
+
+What each distribution contains
+-------------------------------
+
+  wheel / sdist (PyPI)  {{display_name}} code, web UI, demo configs. Dependencies are not bundled.
+  Windows exe           The above, plus the runtime dependencies listed below, CPython and its bundled DLLs,
+                        and the PyInstaller bootloader.
+  Docker image          The above (without PyInstaller), on top of the python:3.12-slim base image.
+
+
+<Vendored data> (<license>)
+---------------------------
+
+(Only if the product vendors files under their own license: where they are, where they come from, the
+license file, NOTICE text if upstream has one. Pass the license file to the generator with
+--include "TITLE=path/to/LICENSE". Delete this section otherwise.)
+
+
+Runtime dependencies
+--------------------
+
+Resolved from {{dist_name}}'s requirements (direct and transitive). The versions are those of the <x.y.z>
+release build; a later build may pick newer versions, and THIRD-PARTY-LICENSES.txt always lists the exact
+ones shipped. (Fill the table from the "Version / License / Home page" lines of a generated
+THIRD-PARTY-LICENSES.txt; refresh it when a dependency is added or removed.)
+
+  Name               Version   License                      Home page
+  -----------------  --------  ---------------------------  ------------------------------------------------
+  sme-sim-common     <x.y.z>   MIT                          https://github.com/smartedge-tech-dev/sme-sim-common
+  ...
+
+
+Windows exe only
+----------------
+
+  CPython 3.12             PSF-2.0. The exe embeds the Python interpreter, standard library and the DLLs
+                           shipped with CPython for Windows. CPython's LICENSE.txt (included in
+                           THIRD-PARTY-LICENSES.txt) also covers the third-party components bundled with it:
+                           OpenSSL, libffi, zlib, bzip2, xz, SQLite, Tcl/Tk, and others.
+                           https://www.python.org/
+  PyInstaller bootloader   GPL-2.0-or-later with the PyInstaller bootloader exception, which allows
+                           distributing the bootloader combined with programs under any license.
+                           https://pyinstaller.org/ (license text in THIRD-PARTY-LICENSES.txt)
+
+
+Docker image
+------------
+
+The image is built on the official Docker image python:3.12-slim (https://hub.docker.com/_/python), which
+is based on Debian. Besides Python (PSF-2.0), it contains Debian system packages under various licenses,
+including GPL and LGPL (for example bash, coreutils and the GNU C Library), plus <packages added by the
+Dockerfile>. These packages are unmodified. {{display_name}} does not distribute their source code
+separately; it is available from Debian (https://www.debian.org/distrib/packages, `apt-get source
+<package>`, https://sources.debian.org/) and through the Docker Official Images program
+(https://github.com/docker-library/python, https://github.com/docker-library/repo-info). The license of
+each Debian package is in /usr/share/doc/<package>/copyright inside the image.

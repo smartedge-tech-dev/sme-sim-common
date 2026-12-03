@@ -260,6 +260,12 @@ docker run -p 8090:8090 -e SME_SIM_TOKEN=change-me <image>
 - pytest プラグイン（asyncio タイムアウト＋ハングダンプ）は `pytest11` エントリーポイントで自動的に有効になります。
 - PyInstaller フック（`pyinstaller40` エントリーポイント）が共通静的ファイルと uvicorn の hidden imports を収集するため、
   製品の spec には自製品のファイルだけを書きます。
+- `python -m sme_sim_common.third_party_licenses --dist <dist_name> --extra-dist pyinstaller -o
+  build/third-party/THIRD-PARTY-LICENSES.txt` は、配布物に含まれるもののライセンス全文を書き出します: 製品とビルド環境での
+  依存関係の閉包（`.dist-info` 内のすべてのライセンスファイル、`licenses/` と `sboms/` を含む）、コードを埋め込むビルドツール
+  （PyInstaller ブートローダー）、ビルドに使った CPython の `LICENSE.txt`。標準ライブラリのみ（＋ `packaging` または pip 同梱版）。
+  製品はビルド時（spec、`release.yml`、Docker の builder ステージ）に実行し、`LICENSE` と手書きの `THIRD-PARTY-NOTICES` と一緒に
+  配布します。`-r`・`--prefix`・`--include`・`--exclude`・`--fallback-dir` は `templates/CHECKLIST.md` の 4 節を参照。
 
 ## シリーズのポート表
 

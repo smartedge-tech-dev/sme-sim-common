@@ -252,6 +252,12 @@ docker run -p 8090:8090 -e SME_SIM_TOKEN=change-me <image>
 - pytest 插件（asyncio 超时 + 挂起转储）通过 `pytest11` entry point 自动启用。
 - PyInstaller hook（`pyinstaller40` entry point）自动收集共通静态文件和 uvicorn 的 hidden imports，
   产品 spec 只需列出自己的文件。
+- `python -m sme_sim_common.third_party_licenses --dist <dist_name> --extra-dist pyinstaller -o
+  build/third-party/THIRD-PARTY-LICENSES.txt` 输出发行物所含内容的许可证全文：产品及其在构建环境中的依赖闭包（`.dist-info`
+  中的全部许可证文件，含 `licenses/` 与 `sboms/`）、嵌入代码的构建工具（PyInstaller bootloader）以及构建所用 CPython 的
+  `LICENSE.txt`。仅依赖标准库（外加 `packaging` 或 pip 内置的副本）。产品在构建时（spec、`release.yml`、Docker builder 阶段）
+  运行它，并与 `LICENSE` 和手写的 `THIRD-PARTY-NOTICES` 一起分发；`-r`、`--prefix`、`--include`、`--exclude`、`--fallback-dir`
+  见 `templates/CHECKLIST.md` 第 4 节。
 
 ## 系列端口表
 
