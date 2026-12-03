@@ -1,6 +1,7 @@
 # Release on a v* tag: Windows onefile exe + GitHub Release (notes from CHANGELOG.md) + PyPI.
-# THIRD-PARTY-NOTICES (repo root, committed) is bundled into the exe by the spec and attached to the
-# release next to the exe (see sme-sim-common templates/CHECKLIST.md section 4).
+# License files (see sme-sim-common templates/CHECKLIST.md section 4): LICENSE and THIRD-PARTY-NOTICES
+# (repo root, committed) plus THIRD-PARTY-LICENSES.txt (full texts, generated at build time with
+# `python -m sme_sim_common.third_party_licenses`) are bundled into the exe and attached to the release.
 # PyPI trusted publishing trusts exactly this workflow file name (release.yml) and the
 # environment name (pypi). Keep both names, and register them on PyPI before the first tag
 # (see sme-sim-common templates/CHECKLIST.md).
@@ -22,10 +23,16 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: python -m pip install . pyinstaller
+      # Full license texts of what the exe bundles; the spec runs the same command again (harmless), the
+      # explicit step makes a generator failure visible on its own.
+      - run: python -m sme_sim_common.third_party_licenses --dist {{dist_name}} --extra-dist pyinstaller -o build/third-party/THIRD-PARTY-LICENSES.txt
       - run: pyinstaller packaging/{{dist_name}}.spec --noconfirm
       - name: Rename artifact with version
         shell: bash
-        run: mv dist/{{dist_name}}.exe "dist/{{dist_name}}-${GITHUB_REF_NAME}-windows.exe"
+        run: |
+          mv dist/{{dist_name}}.exe "dist/{{dist_name}}-${GITHUB_REF_NAME}-windows.exe"
+          cp LICENSE THIRD-PARTY-NOTICES dist/
+          cp build/third-party/THIRD-PARTY-LICENSES.txt "dist/{{dist_name}}-${GITHUB_REF_NAME}-THIRD-PARTY-LICENSES-windows.txt"
       - name: Extract release notes from CHANGELOG.md
         id: notes
         shell: bash
@@ -45,7 +52,9 @@ jobs:
         with:
           files: |
             dist/{{dist_name}}-*-windows.exe
-            THIRD-PARTY-NOTICES
+            dist/{{dist_name}}-*-THIRD-PARTY-LICENSES-windows.txt
+            dist/LICENSE
+            dist/THIRD-PARTY-NOTICES
           body_path: ${{ steps.notes.outputs.found == 'true' && 'release-notes.md' || '' }}
           generate_release_notes: ${{ steps.notes.outputs.found != 'true' }}
 
@@ -67,7 +76,16 @@ jobs:
   # ---------------------------------------------------------------------------------------------
   # Optional: multi-arch Docker image on ghcr.io. Uncomment only for products that ship an image
   # (SME BACnetSim does; SME SerialHub does not - it needs host serial / virtual COM ports, so it is
-  # not released as a container). Needs a Dockerfile at the repo root.
+  # not released as a container). Needs a Dockerfile at the repo root, which generates the license texts
+  # for each architecture inside the image build and ships them with LICENSE and THIRD-PARTY-NOTICES:
+  #
+  #   # builder stage, after `pip install --prefix=/install -r requirements.txt` (sme-sim-common among them)
+  #   RUN PYTHONPATH="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib", vars={"base": "/install"}))')"   #       python -m sme_sim_common.third_party_licenses -r requirements.txt --prefix /install   #           -o /licenses/THIRD-PARTY-LICENSES.txt
+  #   # final stage
+  #   COPY LICENSE THIRD-PARTY-NOTICES ./
+  #   COPY --from=builder /licenses/THIRD-PARTY-LICENSES.txt ./
+  #
+  # (Add `--include "TITLE=path/to/LICENSE"` for vendored data and COPY that file into the builder first.)
   #
   # docker:
   #   runs-on: ubuntu-latest

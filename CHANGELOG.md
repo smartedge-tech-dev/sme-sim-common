@@ -4,6 +4,36 @@ All notable changes to sme-sim-common are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.0.1rc2] - 2026-12-03
+
+### Added
+- `python -m sme_sim_common.third_party_licenses` (module `sme_sim_common/third_party_licenses.py`, from
+  sme-modbus-sim's `scripts/third_party_licenses.py`): writes `THIRD-PARTY-LICENSES.txt` with the full license
+  texts of what a distribution ships: `--dist` roots and / or `-r` requirements files with their requirement
+  closure for the running platform (markers and extras evaluated; all installed distributions without them),
+  every license-like file in each `.dist-info` including `licenses/` and `sboms/`, `--extra-dist` tools that
+  embed code (the PyInstaller bootloader), `--include [TITLE=]PATH` files, and the CPython `LICENSE.txt` of the
+  build interpreter (covers OpenSSL / libffi / ... of Windows CPython). Also `--prefix` (Docker builder
+  `pip install --prefix`), `--exclude`, `--fallback-dir`, `--name`. Stdlib only (plus `packaging` or pip's
+  vendored copy); deterministic output.
+
+### Changed
+- Templates switch from pip-licenses to the two-file model: a committed, hand-written `THIRD-PARTY-NOTICES`
+  (new skeleton `templates/THIRD-PARTY-NOTICES`: per-distribution summary, dependency table, CPython,
+  PyInstaller bootloader exception, Docker base image source note) plus `THIRD-PARTY-LICENSES.txt` generated
+  at build time. `CHECKLIST.md` section 4, the spec (generates the file and bundles it with `LICENSE` and
+  `THIRD-PARTY-NOTICES`), `release.yml` (generate step before pyinstaller; attaches `LICENSE`,
+  `THIRD-PARTY-NOTICES` and `<dist_name>-<tag>-THIRD-PARTY-LICENSES-windows.txt`; Dockerfile snippet in the
+  commented `docker` job) and `docs/{en,ja,zh}/license.md`.
+
+### Product integration
+- Pin `sme-sim-common==2.0.1rc2`. Products generate `THIRD-PARTY-LICENSES.txt` with
+  `python -m sme_sim_common.third_party_licenses` at build time (exe: spec + `release.yml`; Docker: builder
+  stage, per architecture) and ship it with `LICENSE` and `THIRD-PARTY-NOTICES` in the exe, the GitHub Release
+  and `/app` of the Docker image. sme-modbus-sim can replace `scripts/third_party_licenses.py` with it
+  (`-r requirements.txt --include "SME ModbusSim (MIT)=LICENSE" --include "SunSpec model definitions
+  (Apache-2.0)=sme_modbus_sim/data/sunspec/LICENSE" --fallback-dir scripts/licenses --name "SME ModbusSim"`).
+
 ## [2.0.1rc1] - 2026-12-03
 
 ### Changed

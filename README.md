@@ -362,6 +362,14 @@ docker run -p 8090:8090 -e SME_SIM_TOKEN=change-me <image>
   entry point.
 - The PyInstaller hook (`pyinstaller40` entry point) collects the common static files and the uvicorn
   hidden imports, so product spec files list only their own files.
+- `python -m sme_sim_common.third_party_licenses --dist <dist_name> --extra-dist pyinstaller -o
+  build/third-party/THIRD-PARTY-LICENSES.txt` writes the full license texts of what a distribution ships: the
+  product and its requirement closure in the build environment (every license file in the `.dist-info`,
+  including `licenses/` and `sboms/`), build tools that embed code (the PyInstaller bootloader) and the CPython
+  `LICENSE.txt` of the build interpreter. Stdlib only (plus `packaging` or pip's vendored copy). Products run it
+  at build time (spec, `release.yml`, Docker builder stage) and ship the result with `LICENSE` and the
+  hand-written `THIRD-PARTY-NOTICES`; see `templates/CHECKLIST.md` section 4 for `-r`, `--prefix`, `--include`,
+  `--exclude` and `--fallback-dir`.
 
 ## Series port table
 
