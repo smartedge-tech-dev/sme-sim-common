@@ -4,7 +4,41 @@ All notable changes to sme-sim-common are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [2.0.1rc3] - 2026-12-03
+## [2.0.1] - 2026-12-03
+
+Release candidates 2.0.1rc1–rc3 were accepted by sme-modbus-sim, sme-bacnet-sim and sme-ocpp-sim.
+
+### Added
+- Templates: guidance and wiring for `THIRD-PARTY-NOTICES` in product executables: `CHECKLIST.md` (generate it
+  from the build venv with pip-licenses, plus the Python / PyInstaller entries), the spec bundles `LICENSE` and
+  `THIRD-PARTY-NOTICES`, `release.yml` attaches `THIRD-PARTY-NOTICES` to the GitHub Release, and the
+  `docs/{en,ja,zh}/license.md` pages.
+- PyInstaller hook bundles sme-sim-common's own metadata (`copy_metadata`), so its LICENSE is inside the exe.
+- `python -m sme_sim_common.third_party_licenses` (module `sme_sim_common/third_party_licenses.py`, from
+  sme-modbus-sim's `scripts/third_party_licenses.py`): writes `THIRD-PARTY-LICENSES.txt` with the full license
+  texts of what a distribution ships: `--dist` roots and / or `-r` requirements files with their requirement
+  closure for the running platform (markers and extras evaluated; all installed distributions without them),
+  every license-like file in each `.dist-info` including `licenses/` and `sboms/`, `--extra-dist` tools that
+  embed code (the PyInstaller bootloader), `--include [TITLE=]PATH` files, and the CPython `LICENSE.txt` of the
+  build interpreter (covers OpenSSL / libffi / ... of Windows CPython). Also `--prefix` (Docker builder
+  `pip install --prefix`), `--exclude`, `--fallback-dir`, `--name`. Stdlib only (plus `packaging` or pip's
+  vendored copy); deterministic output.
+
+### Changed
+- Copyright holder is `smartedge-tech.com` (#62): the shell copyright line (footer and About,
+  `shell.footer.copyright`, en / ja / zh-CN) defaults to `© {year} smartedge-tech.com · {license} License ·
+  v{version}` instead of `© {year} {product} contributors · ...`; `LICENSE` and `templates/LICENSE` read
+  `Copyright (c) 2026 smartedge-tech.com`. `Shell.init({copyright})` still overrides the line.
+- Package license metadata uses the SPDX form (`license = "MIT"`, `license-files = ["LICENSE"]`, no license
+  classifier; build requires `setuptools>=77`); the wheel carries `License-Expression: MIT`. Same change in
+  `templates/pyproject.toml`.
+- Templates switch from pip-licenses to the two-file model: a committed, hand-written `THIRD-PARTY-NOTICES`
+  (new skeleton `templates/THIRD-PARTY-NOTICES`: per-distribution summary, dependency table, CPython,
+  PyInstaller bootloader exception, Docker base image source note) plus `THIRD-PARTY-LICENSES.txt` generated
+  at build time. `CHECKLIST.md` section 4, the spec (generates the file and bundles it with `LICENSE` and
+  `THIRD-PARTY-NOTICES`), `release.yml` (generate step before pyinstaller; attaches `LICENSE`,
+  `THIRD-PARTY-NOTICES` and `<dist_name>-<tag>-THIRD-PARTY-LICENSES-windows.txt`; Dockerfile snippet in the
+  commented `docker` job) and `docs/{en,ja,zh}/license.md`.
 
 ### Fixed
 - `third_party_licenses` follows optional extras (#65): `--dist NAME[extra,...]` (PEP 508 style, names and
@@ -22,60 +56,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `--all-extras` for optional extras bundled in the exe.
 
 ### Product integration
-- sme-ocpp-sim can replace its extra `--dist paramiko` with `--dist sme-ocpp-sim[sftp]` (or `--all-extras`),
-  which also brings in bcrypt / PyNaCl / invoke from the extra's closure.
-
-## [2.0.1rc2] - 2026-12-03
-
-### Added
-- `python -m sme_sim_common.third_party_licenses` (module `sme_sim_common/third_party_licenses.py`, from
-  sme-modbus-sim's `scripts/third_party_licenses.py`): writes `THIRD-PARTY-LICENSES.txt` with the full license
-  texts of what a distribution ships: `--dist` roots and / or `-r` requirements files with their requirement
-  closure for the running platform (markers and extras evaluated; all installed distributions without them),
-  every license-like file in each `.dist-info` including `licenses/` and `sboms/`, `--extra-dist` tools that
-  embed code (the PyInstaller bootloader), `--include [TITLE=]PATH` files, and the CPython `LICENSE.txt` of the
-  build interpreter (covers OpenSSL / libffi / ... of Windows CPython). Also `--prefix` (Docker builder
-  `pip install --prefix`), `--exclude`, `--fallback-dir`, `--name`. Stdlib only (plus `packaging` or pip's
-  vendored copy); deterministic output.
-
-### Changed
-- Templates switch from pip-licenses to the two-file model: a committed, hand-written `THIRD-PARTY-NOTICES`
-  (new skeleton `templates/THIRD-PARTY-NOTICES`: per-distribution summary, dependency table, CPython,
-  PyInstaller bootloader exception, Docker base image source note) plus `THIRD-PARTY-LICENSES.txt` generated
-  at build time. `CHECKLIST.md` section 4, the spec (generates the file and bundles it with `LICENSE` and
-  `THIRD-PARTY-NOTICES`), `release.yml` (generate step before pyinstaller; attaches `LICENSE`,
-  `THIRD-PARTY-NOTICES` and `<dist_name>-<tag>-THIRD-PARTY-LICENSES-windows.txt`; Dockerfile snippet in the
-  commented `docker` job) and `docs/{en,ja,zh}/license.md`.
-
-### Product integration
-- Pin `sme-sim-common==2.0.1rc2`. Products generate `THIRD-PARTY-LICENSES.txt` with
+- Pin `sme-sim-common==2.0.1`.
+- A product that overrides `Shell.init({copyright})` only to name
+  `smartedge-tech.com` can drop the override; tests asserting `contributors` in the footer need updating.
+- Products generate `THIRD-PARTY-LICENSES.txt` with
   `python -m sme_sim_common.third_party_licenses` at build time (exe: spec + `release.yml`; Docker: builder
   stage, per architecture) and ship it with `LICENSE` and `THIRD-PARTY-NOTICES` in the exe, the GitHub Release
   and `/app` of the Docker image. sme-modbus-sim can replace `scripts/third_party_licenses.py` with it
   (`-r requirements.txt --include "SME ModbusSim (MIT)=LICENSE" --include "SunSpec model definitions
   (Apache-2.0)=sme_modbus_sim/data/sunspec/LICENSE" --fallback-dir scripts/licenses --name "SME ModbusSim"`).
-
-## [2.0.1rc1] - 2026-12-03
-
-### Changed
-- Copyright holder is `smartedge-tech.com` (#62): the shell copyright line (footer and About,
-  `shell.footer.copyright`, en / ja / zh-CN) defaults to `© {year} smartedge-tech.com · {license} License ·
-  v{version}` instead of `© {year} {product} contributors · ...`; `LICENSE` and `templates/LICENSE` read
-  `Copyright (c) 2026 smartedge-tech.com`. `Shell.init({copyright})` still overrides the line.
-- Package license metadata uses the SPDX form (`license = "MIT"`, `license-files = ["LICENSE"]`, no license
-  classifier; build requires `setuptools>=77`); the wheel carries `License-Expression: MIT`. Same change in
-  `templates/pyproject.toml`.
-
-### Added
-- Templates: guidance and wiring for `THIRD-PARTY-NOTICES` in product executables: `CHECKLIST.md` (generate it
-  from the build venv with pip-licenses, plus the Python / PyInstaller entries), the spec bundles `LICENSE` and
-  `THIRD-PARTY-NOTICES`, `release.yml` attaches `THIRD-PARTY-NOTICES` to the GitHub Release, and the
-  `docs/{en,ja,zh}/license.md` pages.
-- PyInstaller hook bundles sme-sim-common's own metadata (`copy_metadata`), so its LICENSE is inside the exe.
-
-### Product integration
-- Pin `sme-sim-common==2.0.1rc1`. A product that overrides `Shell.init({copyright})` only to name
-  `smartedge-tech.com` can drop the override; tests asserting `contributors` in the footer need updating.
+- sme-ocpp-sim can replace its extra `--dist paramiko` with `--dist sme-ocpp-sim[sftp]` (or `--all-extras`),
+  which also brings in bcrypt / PyNaCl / invoke from the extra's closure.
 
 ## [2.0.0] - 2026-12-02
 
