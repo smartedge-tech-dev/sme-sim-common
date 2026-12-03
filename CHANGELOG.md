@@ -4,6 +4,27 @@ All notable changes to sme-sim-common are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.0.1rc3] - 2026-12-03
+
+### Fixed
+- `third_party_licenses` follows optional extras (#65): `--dist NAME[extra,...]` (PEP 508 style, names and
+  extras PEP 503-normalized) adds the requirements of those extras to the closure, recursively with the extras
+  written in each requirement; a missing dependency of a requested extra, or an extra the distribution does not
+  declare, is an error. New `--all-extras`: for each `--dist`, also every extra whose requirements are all
+  installed (extras with missing dependencies are skipped).
+- `third_party_licenses` no longer copies a product's own summaries (#65): files named `THIRD-PARTY-NOTICES`
+  (any extension) or `THIRD-PARTY-LICENSES*` in a `.dist-info` are skipped, and identical license texts are
+  kept once per distribution section.
+- Template `release.yml`: the commented Dockerfile snippet had its three `RUN` lines glued into one (the
+  generator command became a shell comment); restored with `\` continuations and added
+  `--name "{{display_name}}"` so the image's file is not titled "this distribution" (#66).
+- Template `CHECKLIST.md` section 4, `release.yml` and spec comments, README: `--dist <dist_name>[extra,...]` /
+  `--all-extras` for optional extras bundled in the exe.
+
+### Product integration
+- sme-ocpp-sim can replace its extra `--dist paramiko` with `--dist sme-ocpp-sim[sftp]` (or `--all-extras`),
+  which also brings in bcrypt / PyNaCl / invoke from the extra's closure.
+
 ## [2.0.1rc2] - 2026-12-03
 
 ### Added

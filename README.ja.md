@@ -265,7 +265,7 @@ docker run -p 8090:8090 -e SME_SIM_TOKEN=change-me <image>
   依存関係の閉包（`.dist-info` 内のすべてのライセンスファイル、`licenses/` と `sboms/` を含む）、コードを埋め込むビルドツール
   （PyInstaller ブートローダー）、ビルドに使った CPython の `LICENSE.txt`。標準ライブラリのみ（＋ `packaging` または pip 同梱版）。
   製品はビルド時（spec、`release.yml`、Docker の builder ステージ）に実行し、`LICENSE` と手書きの `THIRD-PARTY-NOTICES` と一緒に
-  配布します。`-r`・`--prefix`・`--include`・`--exclude`・`--fallback-dir` は `templates/CHECKLIST.md` の 4 節を参照。
+  配布します。`--dist <dist_name>[extra,...]`・`--all-extras`・`-r`・`--prefix`・`--include`・`--exclude`・`--fallback-dir` は `templates/CHECKLIST.md` の 4 節を参照。
 
 ## シリーズのポート表
 

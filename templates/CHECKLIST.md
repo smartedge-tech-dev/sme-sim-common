@@ -86,11 +86,15 @@ Placeholders (replace all of them, then `grep -rn "{{" .` must find nothing exce
           -o build/third-party/THIRD-PARTY-LICENSES.txt
       ```
 
-      Options: `-r requirements.txt` (closure of a requirements file instead of / besides `--dist`),
+      Options: `--dist <dist_name>[extra,...]` (also the requirements of optional extras bundled in the exe,
+      e.g. `--dist sme-ocpp-sim[sftp]`; a missing dependency of a requested extra is an error),
+      `--all-extras` (for each `--dist`, every extra whose requirements are all installed),
+      `-r requirements.txt` (closure of a requirements file instead of / besides `--dist`),
       `--prefix DIR` (also look in a `pip install --prefix DIR` tree, Docker builder stage),
       `--include "TITLE=path/to/LICENSE"` (vendored data, own section first), `--exclude NAME`,
       `--fallback-dir DIR` (`DIR/<name>.txt` for a dependency whose wheel ships no license file),
-      `--name "<display name>"`. Without `--dist` / `-r` it lists every installed distribution.
+      `--name "<display name>"`. Without `--dist` / `-r` it lists every installed distribution. A product's own
+      `THIRD-PARTY-NOTICES` / `THIRD-PARTY-LICENSES*` in a `.dist-info` are skipped, identical texts kept once.
 - [ ] The spec regenerates `THIRD-PARTY-LICENSES.txt` on every build and ships `LICENSE`,
       `THIRD-PARTY-NOTICES` and `THIRD-PARTY-LICENSES.txt` inside the exe (`datas`, destination `.`).
       `release.yml` generates it before pyinstaller and attaches `LICENSE`, `THIRD-PARTY-NOTICES` and

@@ -17,6 +17,7 @@ root = os.path.abspath(os.path.join(SPECPATH, ".."))
 # environment, the PyInstaller bootloader and CPython (incl. OpenSSL / libffi ... of the Windows build).
 # Regenerated on every build so it never lags behind the dependencies (see CHECKLIST.md section 4).
 # Vendored data with its own license: add  "--include", "TITLE=path/to/LICENSE".
+# Optional extras bundled in the exe: "--dist", "{{dist_name}}[extra,...]" or add "--all-extras".
 third_party_licenses = os.path.join(root, "build", "third-party", "THIRD-PARTY-LICENSES.txt")
 subprocess.run(
     [sys.executable, "-m", "sme_sim_common.third_party_licenses",

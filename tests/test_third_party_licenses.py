@@ -80,3 +80,81 @@ def test_cli_module_exit_0(tmp_path):
     )
     assert proc.returncode == 0, proc.stderr
     assert "wrote" in proc.stdout and out.is_file()
+
+
+def _fake_dist(site, name, requires=(), extras=(), files=None):
+    """A minimal installed distribution: <site>/<name>-1.0.dist-info with METADATA and RECORD."""
+    info = site / f"{name.replace('-', '_')}-1.0.dist-info"
+    info.mkdir(parents=True)
+    meta = [f"Metadata-Version: 2.4", f"Name: {name}", "Version: 1.0", "License-Expression: MIT"]
+    meta += [f"Provides-Extra: {e}" for e in extras] + [f"Requires-Dist: {r}" for r in requires]
+    (info / "METADATA").write_text("\n".join(meta) + "\n", encoding="utf-8")
+    record = [f"{info.name}/METADATA,,", f"{info.name}/RECORD,,"]
+    for rel, text in (files or {}).items():
+        path = info / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        record.append(f"{info.name}/{rel},,")
+    (info / "RECORD").write_text("\n".join(record) + "\n", encoding="utf-8")
+
+
+@pytest.fixture
+def fake_site(tmp_path, monkeypatch):
+    site = tmp_path / "site"
+    _fake_dist(site, "fake-prod", requires=[
+        "pyyaml",
+        'fake-dep[x]; extra == "sftp"',
+        'no-such-distribution-xyz; extra == "dev"',
+    ], extras=["sftp", "dev"], files={
+        "licenses/LICENSE": "Fake product license\n",
+        "licenses/LICENSE.txt": "Fake product license\n",  # identical text under a second name
+        "licenses/THIRD-PARTY-NOTICES": "Product summary notices\n",
+        "licenses/third-party-licenses.txt": "Product summary licenses\n",
+        "licenses/THIRD-PARTY-NOTICES.md": "Product summary notices md\n",
+    })
+    _fake_dist(site, "fake-dep", requires=['fake-sub; extra == "x"'], extras=["x"],
+               files={"licenses/LICENSE": "Fake dep license\n"})
+    _fake_dist(site, "fake-sub", files={"licenses/COPYING": "Fake sub license\n"})
+    monkeypatch.setattr(tpl, "_search_path", lambda prefix: [str(site), *sys.path])
+    return tmp_path
+
+
+def _names(path) -> list[str]:
+    return [t.split()[0].lower() for t in _titles(path.read_text(encoding="utf-8"))[:-1]]
+
+
+def test_dist_without_extras_skips_optional_deps(fake_site):
+    out = fake_site / "out.txt"
+    tpl.main(["--dist", "fake-prod", "-o", str(out)])
+    assert _names(out) == ["fake-prod", "pyyaml"]
+
+
+def test_dist_extras_followed_recursively(fake_site):
+    out = fake_site / "out.txt"
+    tpl.main(["--dist", "Fake_Prod[SFTP]", "-o", str(out)])  # PEP 503 names, extras as written
+    assert _names(out) == ["fake-prod", "fake-dep", "fake-sub", "pyyaml"]
+
+
+def test_dist_extra_with_missing_dep_or_unknown_extra_fails(fake_site):
+    out = fake_site / "out.txt"
+    with pytest.raises(SystemExit, match="no-such-distribution-xyz"):
+        tpl.main(["--dist", "fake-prod[sftp,dev]", "-o", str(out)])
+    with pytest.raises(SystemExit, match="has no extra nope"):
+        tpl.main(["--dist", "fake-prod[nope]", "-o", str(out)])
+
+
+def test_all_extras_takes_installed_extras_only(fake_site):
+    out = fake_site / "out.txt"
+    tpl.main(["--dist", "fake-prod", "--all-extras", "-o", str(out)])
+    assert _names(out) == ["fake-prod", "fake-dep", "fake-sub", "pyyaml"]
+
+
+def test_product_summaries_skipped_and_identical_texts_deduplicated(fake_site):
+    out = fake_site / "out.txt"
+    tpl.main(["--dist", "fake-prod", "-o", str(out)])
+    own = out.read_text(encoding="utf-8").split(tpl.RULE)[2]
+    assert own.count("Fake product license") == 1
+    assert "Product summary" not in own
+    assert tpl._is_product_summary("x.dist-info/licenses/Third-Party-Notices.txt")
+    assert tpl._is_product_summary("x.dist-info/THIRD-PARTY-LICENSES")
+    assert not tpl._is_product_summary("x.dist-info/licenses/NOTICE")

@@ -4,11 +4,13 @@ Writes one plain-text file (THIRD-PARTY-LICENSES.txt) with, in this order:
 
 1. ``--include`` files (the product's own LICENSE, vendored data with its own license, ...);
 2. the distributions to ship: the ``--dist`` roots first, then their requirement closure (and that of
-   ``-r`` requirements files) sorted by name, resolved for the platform this runs on (environment markers
+   ``-r`` requirements files; ``--dist NAME[extra,...]`` / ``--all-extras`` follow the root's optional extras)
+   sorted by name, resolved for the platform this runs on (environment markers
    evaluated, extras followed); without ``--dist`` / ``-r``, every installed distribution. Each section has
    name, version, license, home page and every license-like file the distribution installs, including whole
    ``licenses/`` and ``sboms/`` directories under ``.dist-info`` (httptools' ``licenses/vendor``,
-   pydantic_core / watchfiles SBOMs). A distribution whose wheel ships no license file gets the upstream
+   pydantic_core / watchfiles SBOMs), except a product's own ``THIRD-PARTY-NOTICES`` /
+   ``THIRD-PARTY-LICENSES*`` summaries; identical texts are kept once per section. A distribution whose wheel ships no license file gets the upstream
    text kept in ``--fallback-dir``/<normalized-name>.txt, if there is one;
 3. ``--extra-dist`` distributions, without their requirements (``pyinstaller`` for the bootloader embedded
    in a Windows exe; the other build tools are not shipped);
@@ -82,6 +84,37 @@ def _wanted(req: Requirement, extras: set[str]) -> bool:
     return any(req.marker.evaluate({"extra": extra}) for extra in (extras or {""}))
 
 
+def _root_extras(dist: metadata.Distribution) -> list[str]:
+    """The extras ``dist`` declares (``Provides-Extra``), in metadata order."""
+    return list(dict.fromkeys(e for e in (dist.metadata.get_all("Provides-Extra") or []) if e))
+
+
+def _extra_requirements(dist: metadata.Distribution, extra: str) -> list[Requirement]:
+    """Requirements ``dist`` adds for ``extra`` (on this platform), beyond its unconditional ones."""
+    reqs = [Requirement(spec) for spec in dist.requires or []]
+    return [r for r in reqs if _wanted(r, {extra}) and not _wanted(r, set())]
+
+
+def _with_extras(
+    specs: list[str], dists: dict[str, metadata.Distribution], all_extras: bool
+) -> list[Requirement]:
+    """``--dist NAME[extra,...]`` as requirements; ``all_extras`` adds every extra that is fully installed."""
+    reqs = []
+    for spec in specs:
+        req = Requirement(spec)
+        dist = dists[canonicalize_name(req.name)]
+        provided = {canonicalize_name(e): e for e in _root_extras(dist)}
+        unknown = [e for e in sorted(req.extras) if provided and canonicalize_name(e) not in provided]
+        if unknown:
+            raise SystemExit(f"third_party_licenses: {req.name} has no extra {', '.join(unknown)}")
+        if all_extras:
+            for extra in provided.values():
+                if all(canonicalize_name(r.name) in dists for r in _extra_requirements(dist, extra)):
+                    req.extras.add(extra)
+        reqs.append(req)
+    return reqs
+
+
 def _sort_key(dist: metadata.Distribution) -> str:
     return canonicalize_name(dist.metadata["Name"])
 
@@ -138,6 +171,7 @@ def _home_of(meta: Message) -> str:
 
 def _license_files(dist: metadata.Distribution, fallback_dir: Path | None) -> list[tuple[str, str]]:
     out = []
+    seen_texts: set[str] = set()
     # A legacy egg-info (e.g. `setup.py develop`) lists its sources relative to the project root, where a
     # top-level LICENSE is the project's own license.
     egg_info = str(getattr(dist, "_path", "")).endswith(".egg-info")
@@ -147,6 +181,8 @@ def _license_files(dist: metadata.Distribution, fallback_dir: Path | None) -> li
         in_metadata = ".dist-info/" in posix or ".egg-info/" in posix
         if not in_metadata and not (egg_info and "/" not in rel):
             continue  # only files the wheel declares as metadata, not e.g. a package's own LICENSE module
+        if _is_product_summary(rel):
+            continue  # a product's own THIRD-PARTY-NOTICES / -LICENSES summary, not a license of this dist
         if any(d in posix for d in LICENSE_DIRS) or LICENSE_FILE.search(posix):
             located = Path(f.locate())
             if located.is_file():
@@ -156,7 +192,18 @@ def _license_files(dist: metadata.Distribution, fallback_dir: Path | None) -> li
         if fallback.is_file():
             label = f"{fallback_dir.as_posix()}/{fallback.name} (upstream LICENSE)"
             out.append((label, fallback.read_text(encoding="utf-8")))
-    return sorted(out)
+    unique = []
+    for label, text in sorted(out):
+        key = text.strip()
+        if key not in seen_texts:  # the same text under two names (licenses/LICENSE and LICENSE.txt, ...)
+            seen_texts.add(key)
+            unique.append((label, text))
+    return unique
+
+
+def _is_product_summary(rel: str) -> bool:
+    base = rel.rsplit("/", 1)[-1].upper()
+    return base.split(".", 1)[0] == "THIRD-PARTY-NOTICES" or base.startswith("THIRD-PARTY-LICENSES")
 
 
 def _section(title: str, header: list[str], files: list[tuple[str, str]]) -> str:
@@ -193,16 +240,18 @@ def build(
     exclude: list[str] = (),
     fallback_dir: Path | None = None,
     name: str | None = None,
+    all_extras: bool = False,
 ) -> str:
     """Return the THIRD-PARTY-LICENSES.txt text (see the module docstring for the layout)."""
     dists = _distributions(_search_path(prefix))
     excluded = {canonicalize_name(n) for n in exclude}
-    roots = [canonicalize_name(n) for n in dists_to_ship]
-    missing = [n for n in [*dists_to_ship, *extra_dists] if canonicalize_name(n) not in dists]
+    root_names = [Requirement(spec).name for spec in dists_to_ship]
+    roots = [canonicalize_name(n) for n in root_names]
+    missing = [n for n in [*root_names, *extra_dists] if canonicalize_name(n) not in dists]
     if missing:
         raise SystemExit(f"third_party_licenses: {', '.join(missing)} is not installed")
     if roots or requirements:
-        reqs = [Requirement(n) for n in dists_to_ship]
+        reqs = _with_extras(list(dists_to_ship), dists, all_extras)
         for path in requirements:
             reqs += _read_requirements(path)
         closure = resolve(reqs, dists, excluded)
@@ -244,8 +293,11 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="python -m sme_sim_common.third_party_licenses", description=__doc__.splitlines()[0]
     )
-    ap.add_argument("--dist", action="append", default=[], metavar="NAME",
-                    help="distribution to ship, with its requirement closure (repeatable; listed first)")
+    ap.add_argument("--dist", action="append", default=[], metavar="NAME[EXTRA,...]",
+                    help="distribution to ship, with its requirement closure including the requirements of the "
+                         "given extras (repeatable; listed first)")
+    ap.add_argument("--all-extras", action="store_true",
+                    help="for each --dist, also follow every extra whose requirements are all installed")
     ap.add_argument("-r", "--requirements", action="append", default=[], type=Path, metavar="FILE",
                     help="requirements file whose closure is shipped (repeatable)")
     ap.add_argument("--prefix", help="also look for distributions installed with `pip install --prefix PREFIX`")
@@ -263,7 +315,7 @@ def main(argv: list[str] | None = None) -> int:
     text = build(
         dists_to_ship=args.dist, requirements=args.requirements, prefix=args.prefix,
         extra_dists=args.extra_dist, includes=args.include, exclude=args.exclude,
-        fallback_dir=args.fallback_dir, name=args.name,
+        fallback_dir=args.fallback_dir, name=args.name, all_extras=args.all_extras,
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(text, encoding="utf-8", newline="\n")

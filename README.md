@@ -368,8 +368,8 @@ docker run -p 8090:8090 -e SME_SIM_TOKEN=change-me <image>
   including `licenses/` and `sboms/`), build tools that embed code (the PyInstaller bootloader) and the CPython
   `LICENSE.txt` of the build interpreter. Stdlib only (plus `packaging` or pip's vendored copy). Products run it
   at build time (spec, `release.yml`, Docker builder stage) and ship the result with `LICENSE` and the
-  hand-written `THIRD-PARTY-NOTICES`; see `templates/CHECKLIST.md` section 4 for `-r`, `--prefix`, `--include`,
-  `--exclude` and `--fallback-dir`.
+  hand-written `THIRD-PARTY-NOTICES`; see `templates/CHECKLIST.md` section 4 for `--dist <dist_name>[extra,...]`,
+  `--all-extras`, `-r`, `--prefix`, `--include`, `--exclude` and `--fallback-dir`.
 
 ## Series port table
 
