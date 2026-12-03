@@ -24,7 +24,8 @@ jobs:
           cache: pip
       - run: python -m pip install . pyinstaller
       # Full license texts of what the exe bundles; the spec runs the same command again (harmless), the
-      # explicit step makes a generator failure visible on its own.
+      # explicit step makes a generator failure visible on its own. Optional extras bundled in the exe
+      # (`pip install .[extra]`): use `--dist {{dist_name}}[extra,...]` or add `--all-extras`, here and in the spec.
       - run: python -m sme_sim_common.third_party_licenses --dist {{dist_name}} --extra-dist pyinstaller -o build/third-party/THIRD-PARTY-LICENSES.txt
       - run: pyinstaller packaging/{{dist_name}}.spec --noconfirm
       - name: Rename artifact with version
@@ -80,7 +81,9 @@ jobs:
   # for each architecture inside the image build and ships them with LICENSE and THIRD-PARTY-NOTICES:
   #
   #   # builder stage, after `pip install --prefix=/install -r requirements.txt` (sme-sim-common among them)
-  #   RUN PYTHONPATH="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib", vars={"base": "/install"}))')"   #       python -m sme_sim_common.third_party_licenses -r requirements.txt --prefix /install   #           -o /licenses/THIRD-PARTY-LICENSES.txt
+  #   RUN PYTHONPATH="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib", vars={"base": "/install"}))')" \
+  #       python -m sme_sim_common.third_party_licenses -r requirements.txt --prefix /install \
+  #           --name "{{display_name}}" -o /licenses/THIRD-PARTY-LICENSES.txt
   #   # final stage
   #   COPY LICENSE THIRD-PARTY-NOTICES ./
   #   COPY --from=builder /licenses/THIRD-PARTY-LICENSES.txt ./
